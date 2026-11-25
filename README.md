@@ -15,9 +15,6 @@ any current browser and can be attached to a ticket or sent by mail.
 
 See [`examples/sample-report.html`](examples/sample-report.html) for a report on a synthetic three-member cluster.
 
-A second script, `hz_diag_agent.py`, does the same reading and writes it for an AI agent instead: a Markdown digest
-with the findings ranked, and JSON files with the details. See [For an AI agent](#for-an-ai-agent-hz_diag_agentpy).
-
 ## Quick start
 
 ```bash
@@ -379,50 +376,6 @@ When member logs (or client logs) are found, a *Source* switch adds these tabs:
   neighbouring points are merged for drawing, and zooming in shows them all.
 
 The *How this works* section at the bottom of every report has the details.
-
-## For an AI agent: hz_diag_agent.py
-
-`hz_diag_agent.py` reads the same folder the same way (it uses `hz_diag_parser.py`, which must be in the same
-folder) and writes a folder for an AI agent instead of a report for a browser:
-
-```bash
-python3 hz_diag_agent.py /path/to/diagnostics agent-out/
-```
-
-| File | What it holds |
-|---|---|
-| `summary.md` | The digest, to read first: scope, members, the findings ranked by severity (each with its numbers, its times and the file and key that hold the details), what was checked and found clean, the key events in time order, and a short section per area |
-| `findings.json` | The same findings as data: severity, area, members, start and end, facts, where the details are |
-| `timeline.jsonl` | Every notable event of every source in time order, one JSON object per line: membership and lifecycle events, restarts, late heartbeats, stuck threads, saturated executors, slow operations and invocations, slow calls, long and full GC pauses, member log lines (OutOfMemoryError, lost partitions, split brain, WAN problems...), migrations, CP Subsystem |
-| `cluster.json` | Members, lifetimes and restarts, cluster views, membership events, late heartbeats, the build, JVM and Hazelcast properties and what differs between the members |
-| `metrics.json` | Every metric that changed: per member min, mean, max (and when) and last, and a series of at most `--points` values; per metric the most active maps, threads, executors...; the key metrics (heap, CPU, GC time, queues, pending invocations) |
-| `latency.json` | Per operation, profiler and member: calls, mean, max, the calls of 131 ms, 524 ms and 1 s or more, the worst intervals; MapStore totals |
-| `slow.json` | Slow operations, slow pending invocations, stuck threads, saturated executors |
-| `gc.json` | GC pauses per member: percentiles, by kind and cause, the longest, full GCs, evacuation failures, humongous allocations, heap after GC |
-| `logs.json` | Member logs: warnings and errors, notable lines, exceptions, OutOfMemoryError, health monitor, migrations, CP Subsystem |
-| `network.json` | Bytes received and sent per member and peer, the busiest connections |
-
-Only the files with something in them are written. Times are ISO 8601 with the members' UTC offset, units are in
-the field names (`_ms`, `_us`, `_bytes`, `_per_s`), and every JSON file starts with `about`, what it holds.
-
-It doesn't know about clients and dumps yet: a client is listed as one more member, and thread and heap dumps are
-left out (the HTML report has them).
-
-Why not one big JSON file: an agent does best with a short digest it can read whole, and details it opens only when
-it needs them. A dump of every series would not fit in its context, and most of it would be noise. Give an agent
-with file access (Claude Code, for example) the whole folder: it reads `summary.md`, then queries the rest with `jq`
-or `grep`. In a chat, attach `summary.md`, plus the JSON files it points to if you want the agent to dig.
-
-The findings are heuristics on what was read (a GC pause of 1 s or more, heap use at 90% of the max, an invocation
-past its call timeout, a stuck thread...): each one points to the details that confirm it.
-
-| Option | |
-|---|---|
-| `-m`, `--member`, `--from`, `--to` | As for `hz_diag_parser.py` |
-| `--points N` | Values per series in the JSON files (default 60). The stats always use every value; zoom in with `--from`/`--to` for more detail |
-| `--top N` | Per metric, the N most active maps, threads, executors... (default 10) |
-| `--max-events N` | At most N events in `timeline.jsonl`, the most severe kept first (default 20,000) |
-| `--html` | Also write `report.html`, the same report as `hz_diag_parser.py`, from the same reading |
 
 ## Tips
 
