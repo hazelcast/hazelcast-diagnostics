@@ -10,7 +10,7 @@ It reads:
   Metric[[...]]=value        every metric: heap, os/runtime, gc, partitions, wan, executors, tcp
                              (per thread / pipeline too), operation queues, threads, invocations,
                              maps (per map), everything else
-  OperationsProfiler         latency of the operations each member ran
+  OperationsProfiler         latency of the operations each member ran (and CP Subsystem resets: ResetCPMemberOp)
   InvocationProfiler         latency of the invocations each member sent
   OperationHeartbeat         late operation heartbeats (and MemberHeartbeats)
   SlowOperations             the slow operation detector: slow invocations, their stack traces and details
@@ -56,12 +56,17 @@ Member logs: when the members' own logs are in the directory too (hazelcast.log,
 Hazelcast lines in it, console output with or without colours, rotated or .gz; java.util.logging, log4j, log4j2,
 logback, a date after a level or a prefix, JSON lines, the time of day with the date in the file name), they get
 their own tabs (Source: Member logs): Overview (warnings and errors, every one of them grouped by message, and the
-notable lines: OutOfMemoryError, partitions lost, WAN replication problems, thread starvation / clock leap, clock
-jumps, suspected members, quorum failures, split brain, slow and delayed operations..., then the other errors and
-warnings), Health monitor (the HealthMonitor lines charted), Exceptions (every
-exception, grouped by class and root cause), Migrations (the master's migration plans, their progress and how they
-ended, lost partitions, failed migrations and promotions) and CP Subsystem (groups, Raft roles and terms, elections,
-sessions, persistence). A log is recognised by its Hazelcast lines ([host]:port [cluster] [version]) wherever they
+notable lines: OutOfMemoryError, NativeOutOfMemoryError, failed starts, CP Subsystem resets, partitions lost, WAN
+replication problems, thread starvation / clock leap, clock jumps, suspected members, quorum failures, split brain,
+slow and delayed operations..., then the other errors and warnings), Health monitor (the HealthMonitor lines charted),
+Exceptions (every exception, grouped by class and root cause), Migrations (the master's migration plans, their
+progress and how they ended, lost partitions, failed migrations and promotions) and CP Subsystem (groups, Raft roles
+and terms, elections, sessions, persistence, resets).
+
+OutOfMemoryError (the JVM's), NativeOutOfMemoryError (Hazelcast's native, High-Density memory), failed starts ("Node
+creation failed": the member did not start, whatever the cause) and CP Subsystem resets (from the member logs and from
+ResetCPMemberOp in the OperationsProfiler) are lines on every time chart, each kind in its colour, and rows of What
+happened. A log is recognised by its Hazelcast lines ([host]:port [cluster] [version]) wherever they
 are: a partial log, without the member's start or shutdown, works too. A directory with member logs only works too.
 
 Configuration: the BuildInfo, SystemProperties and ConfigProperties sections (written at the top of each diagnostics
@@ -148,7 +153,7 @@ import sys
 import time
 import zlib
 
-__version__ = "2.18.0"
+__version__ = "2.19.1"
 
 # --------------------------------------------------------------------------- line formats
 # "27-10-2026 15:21:16 1793114476412 Name[..."   (the epoch millis are optional)
@@ -595,6 +600,7 @@ class Unit(object):
         self.events = []            # (t, kind, text, who, size)
         self.hb = []                # (t, kind, peer, no_heartbeat_ms, deviation_pct)
         self.pstreams = {}          # profiler -> [last t, previous ops]
+        self.cpresets = []          # ResetCPMemberOp counted: [dump before (None: before the first one), dump, how many]
         self.prof = {}              # (profiler, op) -> ProfRow
         self.ptimes = []            # display times of profiler dumps
         self.stot = {}              # store latency section -> [last t, last ops, carried over resets, dump times]
@@ -1256,6 +1262,13 @@ def feed_profiler(u, prof, t, ops, ctx, stream=None):
         ctx.counters["duplicate"] += 1
         return
     u.ptimes.append(t)
+    if prof == "O" and (CP_RESET_OP in ops or (st[1] is not None and CP_RESET_OP in st[1])):
+        # a CP Subsystem reset: the master sends ResetCPMemberOp to every other member (listed once it has run; at the
+        # first dump, it ran some time before)
+        n = ops[CP_RESET_OP][0] if CP_RESET_OP in ops else 0
+        n0 = st[1][CP_RESET_OP][0] if st[1] is not None and CP_RESET_OP in st[1] else 0
+        if n > n0 and ctx.inside(t):
+            u.cpresets.append([st[0], t, n - n0])
     if st[0] is None:
         st[0], st[1] = t, ops
         return
@@ -1637,12 +1650,30 @@ def timestamp_by_name(name):
     return len(w) > 1 and ("start" in w or "end" in w) and w[-1] in TIMESTAMP_TAIL
 
 
-def unit_by_name(name):
-    """For a metric logged without unit=...: tcp.bytesSend.WAN and the like are bytes."""
-    for seg in name.split("."):
-        if "bytes" in (w.lower() for w in CAMEL_RE.findall(seg)):
+# sizes in bytes that Hazelcast logs with no unit, or as a count (its probes have no unit: map.heapCost and
+# map.merkleTreesCost come with unit=count; runtime.usedMemory, os.freePhysicalMemorySize and the like with none): the
+# last words of their names
+BYTES_TAILS = (("heap", "cost"), ("memory", "cost"), ("merkle", "trees", "cost"), ("memory", "size"), ("space", "size"))
+BYTES_MEMORY = frozenset(("free", "used", "total", "max", "committed"))        # runtime.freeMemory, usedMemory...
+BYTES_MEMORY_STATS = frozenset(("heap", "native", "physical", "metadata"))     # memory.usedHeap, memory.maxNative...
+
+
+def unit_by_name(name, unit=""):
+    """The unit of a metric: the one it is logged with, unless there is none or it is a count and its name says bytes
+    (tcp.bytesSend.WAN, map.heapCost, runtime.usedMemory, os.totalPhysicalMemorySize...)."""
+    if unit and unit != "count":
+        return unit
+    w = name_words(name)
+    for tail in BYTES_TAILS:
+        if tuple(w[-len(tail):]) == tail:
             return "bytes"
-    return None
+    if len(w) >= 2 and ((w[-1] == "memory" and w[-2] in BYTES_MEMORY) or (name.startswith("memory.") and w[-1] in BYTES_MEMORY_STATS)):
+        return "bytes"
+    if not unit:
+        for seg in name.split("."):
+            if "bytes" in (x.lower() for x in CAMEL_RE.findall(seg)):
+                return "bytes"
+    return unit or None
 
 
 TAG_SKIP = ("unit", "metric")
@@ -1715,7 +1746,7 @@ class MetricInfo(object):
 
     def __init__(self, name, unit):
         self.name = name
-        self.unit = unit or unit_by_name(name)
+        self.unit = unit_by_name(name, unit)
         self.tagkeys = None
         self.series = []        # (unit, entity label, map key, MSeries)
         self.kind = "g"
@@ -4259,6 +4290,13 @@ HZ_LOCAL_RE = re.compile(r"^(?:\[LOCAL\]|[\w.-]+) \[([^\]]*)\] \[(\d[^\]]*)\] ?"
 EXC_RE = re.compile(r"(?<![\w$.])((?:[a-z_$][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error|Throwable))(?![\w$])(?::\s?(.*))?")
 NORM_RE = re.compile(r"0x[0-9a-fA-F]+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d+")
 OOME_RE = re.compile(r"OutOfMemoryError(?::\s*([^\n]*))?")
+# a CP Subsystem reset (RaftService): the master's "Resetting ...", every member's "Local CP state is reset ..." (the
+# master's too), or "Ignoring reset request ..." when the member had it already; the seed is the master's clock then
+CP_RESET_RE = re.compile(r"Resetting CP Subsystem with groupId seed: (\d+)|Local CP state is reset with groupId seed: (\d+)|"
+                         r"Ignoring reset request\. Current groupId seed is already equal to (\d+)")
+CP_RESET_OP = "com.hazelcast.cp.internal.operation.ResetCPMemberOp"     # what the master sends every other member
+CP_RESET_SLACK = 120000             # a reset in the diagnostics this close to one in the logs is that one (clocks, periods)
+CP_RESET_FAR = 600000               # one the diagnostics place no better than this: listed, not drawn
 MEMBERS_LIST_RE = re.compile(r"Members \{size:(\d+), ver:(\d+)\}|Members \[(\d+)\] \{")
 MEMBER_LINE_RE = re.compile(r"^\s*Member \[([^\]]+)\]:(\d{1,5})")
 LIFECYCLE_RE = re.compile(r"^\s*\[[^\]]+\]:\d{1,5} is (STARTING|STARTED|SHUTTING_DOWN|SHUTDOWN|MERGING|MERGED|MERGE_FAILED)\b")
@@ -4798,6 +4836,10 @@ class LogCollector(object):
     def __init__(self):
         self.excs = {}
         self.oome = []                      # [t, member index, reason, logger, text]
+        self.oomek = []                     # the same lines: [kind (jvm, native, start), level]
+        self.nodefail = []                  # "Node creation failed": [t, member index, cause, logger, text, level]
+        self.cpreset = []                   # CP Subsystem reset lines: [t, member index, seed, 1 started / 2 done / 3 ignored,
+        #                                     level, logger, text]
         self.uuids = {}                     # CP member uuid -> address label
         self.cplog = {}                     # logger -> whether it is a CP Subsystem one
         self.msgs = {}                      # (level, logger, exception, text without its numbers) -> MsgGroup
@@ -4855,11 +4897,24 @@ class LogCollector(object):
                 text_lines.append(x)
         blob = "\n".join(text_lines)
         cat = exc = None
+        # "Node creation failed": the member did not start (Node's constructor threw: a NativeOutOfMemoryError from the
+        # free memory check, a configuration or licence problem...)
+        failed_start = hzline and "Node creation failed" in head[:80]
         if "OutOfMemoryError" in blob:
             mo = OOME_RE.search(blob)
             reason = (mo.group(1) or "").strip()[:120] if mo else ""
             self.oome.append([t, lm.index, reason, logger, head.strip()[:400]])
+            i = mo.start() if mo else blob.find("OutOfMemoryError")
+            self.oomek.append(["start" if failed_start else "native" if blob[max(0, i - 6):i] == "Native" else "jvm", level])
             cat = "oome"
+        if failed_start:
+            cause = ""
+            for x in text_lines[:12]:
+                mx = EXC_RE.search(x)
+                if mx:
+                    cause = (mx.group(1) + (": " + mx.group(2).strip() if mx.group(2) and mx.group(2).strip() else ""))[:240]
+                    break
+            self.nodefail.append([t, lm.index, cause, logger, head.strip()[:400], level])
         if "Exception" in blob or "Error" in blob or "Throwable" in blob:
             exc = self.exception(lm, t, level, logger, msg, extra, text_lines)
         if cat is None and "on completed future" in head:
@@ -4891,12 +4946,15 @@ class LogCollector(object):
                 if ml:
                     head = ml.group(1)
                     cat = "lifecycle"
+        reset = CP_RESET_RE.search(head) if "groupId seed" in head else None
         if level in ("W", "E"):
             self.message(lm, t, level, logger, head, cat, exc)
-            if cat is None:                 # listed with the notable lines too, as one of the others
-                cat = "error" if level == "E" else "warning"
+            if cat is None and not failed_start and reset is None:     # listed with the notable lines too, as one of the
+                cat = "error" if level == "E" else "warning"    # others (failed starts and CP resets have lists of their own)
         if cat is not None:
             self.event(lm, cat, t, level, logger, head)
+        if reset is not None:
+            self.cpreset.append([t, lm.index, int(reset.group(reset.lastindex)), reset.lastindex, level, logger, head.strip()[:400]])
         cpl = self.cplog.get(logger)
         if cpl is None:
             cpl = self.cplog[logger] = bool(CP_LOGGER_RE.search(logger))
@@ -5368,11 +5426,96 @@ def export_logs(lms, col):
                                  pr["tot"], pr["o"] or "", pr["el"], [int(x) for q in pr["pts"] for x in q]])
     mig["rows"].sort(key=lambda e: (e[0], e[1], e[5]))
     mig["rows"] = [e[:5] for e in mig["rows"]]
+    order = sorted(range(len(col.oome)), key=lambda i: col.oome[i][0])
     return {"files": files, "info": info, "cats": [[c[0], c[1], c[2]] for c in LOG_CATS], "levels": levels,
-            "events": events, "evbins": evbins, "exc": excs, "oome": sorted(col.oome, key=lambda r: r[0]),
+            "events": events, "evbins": evbins, "exc": excs, "oome": [col.oome[i] for i in order],
+            "oomek": [col.oomek[i] for i in order], "nodefail": sorted(col.nodefail, key=lambda r: r[0]),
+            "cpreset": [[r[0], r[1], r[4], r[5], r[6]] for r in sorted(col.cpreset, key=lambda r: (r[0], r[1]))],
             "health": {"keys": hkeys, "rows": health}, "membership": membership, "cp": cp, "roles": roles,
             "uuids": col.uuids, "sampled": sampled, "cpbins": cpbins, "mig": mig, "msgs": msgs, "msgcap": MAX_MSG_KINDS,
             "ocats": [list(c) for c in OTHER_CATS], "oevents": oevents, "oevbins": oevbins, "osampled": osampled}
+
+
+def export_cpresets(members, col):
+    """CP Subsystem resets, from both sources, one entry each: {t: where to draw it (None: not drawn), lo, hi: when it
+    happened at the earliest and the latest (equal when a log line gives the time), exact: from the logs, seed, by: the
+    master that started it, logs: the members that logged their CP state reset, ign: the ones that logged they ignored
+    it, diag: [[member, dump before (None: before its first dump), dump, how many]], before: only known to be before
+    the diagnostics start}.
+    The logs: the master's "Resetting CP Subsystem with groupId seed: S" and every member's "Local CP state is reset
+    with groupId seed: S", one reset per seed. The diagnostics: ResetCPMemberOp counted by a member's OperationsProfiler
+    between two dumps (the master sends it to the others, so they count it, not the master); within CP_RESET_SLACK of a
+    reset in the logs, it is that one; otherwise the members' counts that overlap in time are one reset."""
+    out, by_seed = [], {}
+    for t, mi, seed, kind in (r[:4] for r in sorted(col.cpreset, key=lambda r: (r[0], r[1]))):
+        e = by_seed.get(seed)
+        if e is None:
+            e = by_seed[seed] = {"t": t, "lo": t, "hi": t, "exact": True, "seed": seed, "by": None, "logs": [], "ign": [],
+                                 "diag": [], "before": False}
+            out.append(e)
+        if kind == 1:                           # the master's line: the time of the reset (others may print whole seconds)
+            e["by"] = mi
+            e["t"] = e["lo"] = e["hi"] = t
+        elif mi not in e["logs" if kind == 2 else "ign"]:
+            e["logs" if kind == 2 else "ign"].append(mi)
+    for e in out:
+        e["logs"].sort()
+        e["ign"].sort()
+    incs = sorted(([mi, t0, t1, n] for mi, m in enumerate(members) for u in m.units for t0, t1, n in u.cpresets),
+                  key=lambda r: (r[2], r[0]))
+    rest = []
+    for inc in incs:
+        mi, t0, t1, n = inc
+        hits = [e for e in out if (t0 is None or e["t"] >= t0 - CP_RESET_SLACK) and e["t"] <= t1 + CP_RESET_SLACK]
+        if hits:                                # the one in the logs closest to the dumps (the latest before, at the first dump)
+            e = min(hits, key=lambda e: t1 - e["t"] if t0 is None else max(0, t0 - e["t"], e["t"] - t1))
+            e["diag"].append(inc)
+        else:
+            rest.append(inc)
+    found = []
+    for inc in rest:                            # no log line for it: the members' counts that overlap are one reset
+        mi, t0, t1, n = inc
+        if t0 is None:
+            e = next((e for e in found if e["before"]), None)
+            if e is None:
+                e = {"t": None, "lo": None, "hi": t1, "exact": False, "seed": None, "by": None, "logs": [], "ign": [], "diag": [],
+                     "before": True}
+                found.append(e)
+            e["hi"] = min(e["hi"], t1)
+            e["diag"].append(inc)
+            continue
+        e = next((e for e in found if not e["before"] and t0 <= e["hi"] + CP_RESET_SLACK // 4 and t1 >= e["lo"] - CP_RESET_SLACK // 4
+                  and all(d[0] != mi for d in e["diag"])), None)
+        if e is None:
+            e = {"t": None, "lo": t0, "hi": t1, "exact": False, "seed": None, "by": None, "logs": [], "ign": [], "diag": [], "before": False}
+            found.append(e)
+        elif max(e["lo"], t0) <= min(e["hi"], t1):     # narrower, where the clocks agree
+            e["lo"], e["hi"] = max(e["lo"], t0), min(e["hi"], t1)
+        e["diag"].append(inc)
+    for e in found:
+        if not e["before"] and e["hi"] - e["lo"] <= CP_RESET_FAR:
+            e["t"] = e["hi"]                    # drawn at the first dump that has it
+    out += found
+    for e in out:
+        for k in ("t", "lo", "hi"):
+            if e[k] is not None:
+                e[k] = int(e[k])
+        e["diag"] = [[d[0], int(d[1]) if d[1] is not None else None, int(d[2]), d[3]] for d in sorted(e["diag"], key=lambda d: (d[2], d[0]))]
+    return sorted(out, key=lambda e: (e["t"] if e["t"] is not None else e["hi"], e["before"]))
+
+
+def cpreset_text(e, labels):
+    """One CP Subsystem reset, for the console."""
+    def who(ms):
+        return ", ".join(labels[m] for m in ms)
+    dm = [d[0] for d in e["diag"]]
+    if e["before"]:
+        return "before %s (ResetCPMemberOp already counted at the first dump of %s)" % (fmt_time(e["hi"]), who(dm))
+    if e["exact"]:
+        return "%s%s, seed %d%s%s%s" % (fmt_time(e["t"]), " by the master " + labels[e["by"]] if e["by"] is not None else "", e["seed"],
+                                        ", CP state reset on " + who(e["logs"]) if e["logs"] else "", ", ignored by " + who(e["ign"]) if e["ign"] else "",
+                                        ", ResetCPMemberOp counted on " + who(dm) if dm else "")
+    return "between %s and %s (ResetCPMemberOp counted on %s)" % (fmt_time(e["lo"]), fmt_time(e["hi"]), who(dm))
 
 
 def health_values(times, vals, counter):
@@ -8231,6 +8374,7 @@ def analyze(args):
     runs, lists = export_cluster(members)
     events, dropped, hb = export_events(members)
     logs = export_logs(lms, col)
+    cpresets = export_cpresets(members, col)
     meta = {
         "version": __version__,
         "generated": datetime.datetime.now().strftime("%d-%m-%Y %H:%M"),
@@ -8270,7 +8414,7 @@ def analyze(args):
         "ops": prof["ops"],
         "events": events, "cluster": runs, "lists": lists, "hb": hb, "threads": stuck, "pools": pools, "transfer": transfer,
         "slowops": slowops, "inv": invs, "props": props, "gc": gc, "store": store, "logs": logs, "dumps": dumps,
-        "wq": writeq,
+        "wq": writeq, "cpresets": cpresets,
     }
     return Analysis(payload=payload, prof=prof, meta=meta, plist=plist, members=members, lms=lms, col=col, gcfiles=gcfiles,
                     skipped=skipped, uptime_axis=uptime_axis, rng=rng, time_note=time_note, mx=mx, mgrid=mgrid, pnative=pnative,
@@ -8479,9 +8623,15 @@ def run(args):
         who = " and ".join(x for x in ("%d member(s)" % (len(lms) - ncl) if len(lms) > ncl else "", "%d client(s)" % ncl if ncl else "") if x)
         p("  logs     : %s records from %s; %d exception kind(s), %s occurrence(s); %s health monitor sample(s)"
           % (format(nrec, ","), who, len(col.excs), format(nexc, ","), format(hs, ",")))
-        if col.oome:
-            p("  logs     : %d OutOfMemoryError(s): %s" % (len(col.oome), "; ".join(
-                "%s %s %s" % (fmt_time(r[0]), labels[r[1]], r[2] or "") for r in col.oome[:5])))
+        for kind, what in (("jvm", "OutOfMemoryError(s)"), ("native", "NativeOutOfMemoryError(s), native memory")):
+            rows = sorted((r for r, k in zip(col.oome, col.oomek) if k[0] == kind), key=lambda r: r[0])
+            if rows:
+                p("  logs     : %d %s: %s" % (len(rows), what, "; ".join(
+                    "%s %s %s" % (fmt_time(r[0]), labels[r[1]], r[2] or "") for r in rows[:5])))
+        if col.nodefail:
+            rows = sorted(col.nodefail, key=lambda r: r[0])
+            p("  logs     : %d member start(s) failed (Node creation failed): %s" % (len(rows), "; ".join(
+                "%s %s %s" % (fmt_time(r[0]), labels[r[1]], (r[2] or "no cause logged")[:110]) for r in rows[:5])))
         notable = {}
         for lm in lms:
             for cat, n in lm.ecount.items():
@@ -8507,6 +8657,9 @@ def run(args):
             p("  cp       : %s line(s); %d group(s)%s; %d leader election(s) won, %d session(s) created, %d warning(s) / error(s)"
               % (format(sum(cpn.values()), ","), len(groups), " (" + ", ".join(groups[:6]) + ")" if groups else "",
                  cpn.get("leader", 0), cpn.get("session", 0), sum(1 for r in logs["cp"] if r[5] in ("W", "E"))))
+    cpr = payload["cpresets"]
+    if cpr:
+        p("  cp reset : %d CP Subsystem reset(s): %s" % (len(cpr), "; ".join(cpreset_text(e, labels) for e in cpr[:5])))
     dumps = a.dumps
     if dumps:
         ft = fmt_uptime if uptime_axis else fmt_time
@@ -8638,6 +8791,7 @@ HTML_TEMPLATE = r"""<!doctype html>
   --row-sel: rgba(42,120,214,0.09); --stuck: #e34948; --stuck-band: rgba(227,73,72,0.13);
   --warn: #c98500; --logs: #6250d6; --logs-soft: rgba(98,80,214,0.07);
   --tin: #2a78d6; --tout: #eb6834; --msel: rgba(42,120,214,0.10);
+  --native: #c2338a; --cpr: #0b7a7c;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -8650,6 +8804,7 @@ HTML_TEMPLATE = r"""<!doctype html>
     --row-sel: rgba(57,135,229,0.14); --stuck: #e66767; --stuck-band: rgba(230,103,103,0.17);
     --warn: #eda100; --logs: #9085e9; --logs-soft: rgba(144,133,233,0.13);
     --tin: #3987e5; --tout: #d95926; --msel: rgba(57,135,229,0.16);
+    --native: #e66bb4; --cpr: #2fbfbf;
   }
 }
 :root[data-theme="dark"] {
@@ -8660,6 +8815,7 @@ HTML_TEMPLATE = r"""<!doctype html>
   --row-sel: rgba(57,135,229,0.14); --stuck: #e66767; --stuck-band: rgba(230,103,103,0.17);
   --warn: #eda100; --logs: #9085e9; --logs-soft: rgba(144,133,233,0.13);
   --tin: #3987e5; --tout: #d95926; --msel: rgba(57,135,229,0.16);
+  --native: #e66bb4; --cpr: #2fbfbf;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -8706,10 +8862,13 @@ details.files ul { margin: 6px 0 0; padding-left: 18px; max-height: 260px; overf
 .kpi.alert { border-color: var(--stuck); }
 .card.alert { border-color: var(--stuck); box-shadow: inset 3px 0 0 var(--stuck); }
 .logsec .card:not(.alert) { box-shadow: inset 3px 0 0 var(--logs); }
+.card.alert-native, .logsec .card.alert-native { border-color: var(--native); box-shadow: inset 3px 0 0 var(--native); }
 pre.sample { font-family: var(--mono); font-size: 11.5px; line-height: 1.5; background: var(--chip); color: var(--ink);
   border-radius: 8px; padding: 10px 12px; margin: 8px 0 0; overflow: auto; max-height: 380px; white-space: pre; }
 .lvl-E { color: var(--stuck); font-weight: 600; }
 .lvl-W { color: var(--warn); font-weight: 600; }
+.lvl-N { color: var(--native); font-weight: 600; }
+.lvl-C { color: var(--cpr); font-weight: 600; }
 td.msg { white-space: normal; overflow-wrap: anywhere; min-width: 280px; font-size: 12px; }
 .toolbar { border-bottom: 1px solid var(--border); padding: 8px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .ctxbar { border-bottom: 1px solid var(--border); padding: 7px 0; }
@@ -8741,10 +8900,14 @@ input[type="search"] { width: 200px; }
 .spacer { flex: 1 1 auto; }
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 14px 0 0; }
 .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; min-width: 0; }
-.kpi-label { font-size: 12px; color: var(--ink-2); }
+.kpi-label { font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
 .kpi-value { font-size: 24px; font-weight: 600; line-height: 1.25; margin-top: 2px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
 .kpi-value.bad { color: var(--stuck); }
+.kpi-value.native { color: var(--native); }
+.kpi-value.warnv { color: var(--warn); }
+.kpi-value.cprv { color: var(--cpr); }
+.kpi.alert-native { border-color: var(--native); }
 .kpi.link { cursor: pointer; }
 .kpi.link:hover { border-color: var(--axis); }
 .kpi.link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -8765,6 +8928,9 @@ code, .mname { font-family: var(--mono); font-size: 11.5px; color: var(--muted);
 .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; display: inline-block; }
 .lg-note { font-size: 11.5px; color: var(--muted); }
 .key-oome { height: 0; border-top: 2px dashed var(--stuck); border-radius: 0; }
+.key-noome { height: 0; border-top: 2px dashed var(--native); border-radius: 0; }
+.key-start { height: 0; border-top: 2px dashed var(--warn); border-radius: 0; }
+.key-cpr { height: 0; border-top: 2px solid var(--cpr); border-radius: 0; }
 .key-dump { height: 0; border-top: 2px dotted var(--ink-2); border-radius: 0; }
 pre.sample.tall { max-height: 640px; }
 .chart { position: relative; margin-top: 6px; }
@@ -8801,9 +8967,15 @@ svg.plot { display: block; width: 100%; touch-action: pan-y; -webkit-user-select
 .plot .bar-label { fill: var(--ink); font-size: 10px; font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 2.5px;
   stroke-linejoin: round; pointer-events: none; }
 .plot .oomeline { stroke: var(--stuck); stroke-width: 1.5; stroke-dasharray: 4 3; shape-rendering: crispEdges; }
+.plot .noomeline { stroke: var(--native); stroke-width: 1.5; stroke-dasharray: 4 3; shape-rendering: crispEdges; }
+.plot .startline { stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 2 3; shape-rendering: crispEdges; }
+.plot .cprline { stroke: var(--cpr); stroke-width: 1.5; shape-rendering: crispEdges; }
 .plot .dumpline { stroke: var(--ink-2); stroke-width: 1.5; stroke-dasharray: 1 3; shape-rendering: crispEdges; }
 .plot .dump-label { fill: var(--ink-2); font-size: 10.5px; font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
 .plot .oome-label { fill: var(--stuck); font-size: 10.5px; font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
+.plot .noome-label { fill: var(--native); }
+.plot .start-label { fill: var(--warn); }
+.plot .cpr-label { fill: var(--cpr); }
 .plot.clickable .hit { cursor: pointer; }
 .plot .gcdot { stroke: var(--surface); stroke-width: 1; }
 .plot .gcfail { stroke: var(--stuck); stroke-width: 1; stroke-dasharray: 1 3; shape-rendering: crispEdges; }
@@ -8930,7 +9102,12 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         second between two dumps of the same lifetime; a drop (restart) is skipped, not drawn as a negative rate.
         Everything else (sizes, used heap, pending counts) is a gauge, shown as the highest value in each time bin.
         The logs don't say which is which: names with words like <i>size</i>, <i>pending</i>, <i>used</i>,
-        <i>max</i> are gauges; any other metric that never went down is a counter.</li>
+        <i>max</i> are gauges; any other metric that never went down is a counter. Units are the ones the dumps give
+        (<code>unit=bytes</code>, <code>ms</code>, <code>percent</code>...), except for the sizes Hazelcast logs as a
+        count or with no unit, which are read as bytes: <code>map.heapCost</code>, <code>map.merkleTreesCost</code>,
+        <code>runtime.usedMemory</code>, <code>freeMemory</code>, <code>totalMemory</code>, <code>maxMemory</code>,
+        <code>os.freePhysicalMemorySize</code>, <code>totalPhysicalMemorySize</code>,
+        <code>committedVirtualMemorySize</code>, <code>freeSwapSpaceSize</code>, <code>totalSwapSpaceSize</code>.</li>
       <li><b>Data structures</b>: maps, multimaps, replicated maps, caches, queues, topics, reliable topics,
         executors (<code>executor.*</code> with a name; the internal pools, <code>executor.internal.*</code>, are on the
         Operations tab), flake ID generators, PN counters… one kind at a time: a metric chart, a table of every
@@ -9056,8 +9233,11 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         the reason in <i>Members and files</i> and in the console. A log belongs to the member whose address its lines
         print; a member with logs but no diagnostics gets its own entry. A client's log (its instance name before
         <code>[cluster] [version]</code>) goes with that client. Their tabs (<i>Source: Member logs</i>, in
-        purple) chart the HealthMonitor lines, every exception grouped by class and root cause, OutOfMemoryError (also
-        marked on every chart of both sources), the lines that matter (partitions lost:
+        purple) chart the HealthMonitor lines, every exception grouped by class and root cause, OutOfMemoryError (the
+        JVM's, <code>java.lang.OutOfMemoryError</code>) and <code>NativeOutOfMemoryError</code> (Hazelcast's native,
+        High-Density memory) apart, the members that failed to start (<code>Node creation failed</code>, whatever the
+        cause, even a NativeOutOfMemoryError from the free memory check: that member did not start, and it is not
+        counted as an OutOfMemoryError), the lines that matter (partitions lost:
         <code>partitionId=N is completely lost!</code>; WAN replication problems: the event queue full and events
         dropped, failures, warnings and errors of the WAN classes; thread starvation and clock leaps, system clock
         jumps, suspected members, quorum and split-brain protection failures, split brain and merges, slow and delayed
@@ -9081,6 +9261,19 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         plan's <code>repartitionTime</code>, which keeps the plans apart (a plan whose first line is not in the logs
         starts at its repartitionTime). Lost partitions, failed promotions and migrations, and changes to the partition
         table are listed by kind.</li>
+      <li><b>OutOfMemoryError, failed starts and CP Subsystem resets</b> are a line each on every time chart of both
+        sources, in their own colours (OutOfMemoryError red, NativeOutOfMemoryError magenta, failed starts amber, CP
+        resets teal), a row each of <i>What happened</i> and a tile on the Overview. A CP Subsystem reset
+        (<code>CPSubsystemManagementService.reset()</code>, from Management Center, the REST API or code) runs on the
+        master. In the member logs, the master writes <code>Resetting CP Subsystem with groupId seed: N</code> and every
+        member <code>Local CP state is reset with groupId seed: N</code>: one reset per seed, at the master's line. In the
+        diagnostics, the master sends <code>ResetCPMemberOp</code> to every other member, so their OperationsProfiler
+        lists it once it has run (counted since the member started; the master resets itself and never lists it): a count
+        that went up between two dumps places a reset between them, and the counts of the members that overlap in time
+        are one reset, drawn at the first dump that has it. Within 2 minutes of a reset in the logs, it is that one. A
+        count already there at a member's first dump is a reset before these diagnostics: listed, not drawn, as is one
+        the dumps place no better than within 10 minutes. Both CP Subsystem tabs list every reset: when, how it is known,
+        the master, the members, the seed.</li>
       <li><b>Configuration</b> comes from the BuildInfo, SystemProperties and ConfigProperties sections each member
         writes at the top of each diagnostics file. A member with several lifetimes shows its last one, and the values
         its earlier lifetimes had are marked. The JVM arguments are read from <code>java.vm.args</code>; heap and GC
@@ -9418,14 +9611,28 @@ const DEFTAB = HASDIAG ? "overview" : HASLOGS ? "logs" : HASGC ? "gc" : "dumps";
 // the dumps go with the diagnostics tabs, else with the member logs', else with the GC tab
 const DUMPGROUP = HASDIAG ? "diag" : HASLOGS ? "logs" : "gc";
 const groupOf = id => id === "dumps" ? DUMPGROUP : id === "logs" || id.indexOf("logs-") === 0 || (id === "gc" && !HASDIAG && HASLOGS) ? "logs" : id === "gc" && !HASDIAG ? "gc" : "diag";
-const LOG_OOME = HASLOGS ? D.logs.oome : [];
+// OutOfMemoryError lines, [t, member, reason, logger, text, kind, level], by kind: the JVM's (java.lang.OutOfMemoryError:
+// heap, metaspace, threads...), native (Hazelcast's NativeOutOfMemoryError: High-Density memory) and the ones of a member
+// that did not start ("Node creation failed": with the failed starts, NODEFAIL, not here)
+const OOMES = HASLOGS ? D.logs.oome.map((o, i) => o.concat((D.logs.oomek || [])[i] || ["jvm", "E"])) : [];
+const LOG_OOME = OOMES.filter(o => o[5] === "jvm");
+const LOG_NOOME = OOMES.filter(o => o[5] === "native");
+// "Node creation failed": [t, member, cause, logger, text, level]
+const NODEFAIL = HASLOGS ? (D.logs.nodefail || []) : [];
+const nodefailCause = c => { const i = c.indexOf(":"); return i < 0 ? shortCls(c) : shortCls(c.slice(0, i)) + c.slice(i); };
+// what an OutOfMemoryError says (the line has it whole, up to 400 characters), and its line when that says more
+const oomeReason = o => { const i = o[4].indexOf("OutOfMemoryError:"); return i >= 0 ? o[4].slice(i + 17).trim() : o[2] || ""; };
+const oomeText = o => { const r = oomeReason(o); return !r ? o[4] : o[4].indexOf(r) >= 0 ? r : r + " \u00b7 " + o[4]; };
+// CP Subsystem resets, from the member logs and the diagnostics (ResetCPMemberOp): {t (null: not drawn), lo, hi, exact, seed,
+// by: the master, logs, ign: the members that logged it, diag: [[member, dump before, dump, count]], before}
+const CPRESETS = D.cpresets || [];
 const LOGX = HASLOGS ? D.logs.exc : [];
 const LOGCP = HASLOGS ? D.logs.cp : [];
 const state = { tab: "overview", member: "all", prof: "both", group: "member", q: "", x0: X_MIN, x1: X_MAX,
   log: true, mapMetric: null, mapSel: null, mapSort: { key: null, dir: -1 },
   evKind: "all", thSel: null, thSort: { key: "a", dir: 1 }, last: {},
   logCat: "all", excSel: null, excSort: { key: "n", dir: -1 }, cpKind: "all", satSort: { key: "a", dir: 1 },
-  logLvl: "all", msgSel: null, msgSort: { key: "n", dir: -1 }, msgAll: false,
+  logLvl: "all", msgSel: null, msgSort: { key: "n", dir: -1 }, msgAll: false, cprSort: { key: "t0", dir: 1 },
   dragMode: "zoom", msel: null, trKind: "all", trSel: null, trSort: { key: "tot", dir: -1 }, wanPub: null, cpGroup: null,
   dumpSel: null, dumpGroup: null, dumpSort: { key: "t0", dir: 1 }, dumpLockSort: { key: "w", dir: -1 }, dumpFamSort: { key: "n", dir: -1 },
   hzwSel: null, hzwTdSort: { key: "s", dir: 1 }, lvQ: null, lvG: null, wqSel: null, wqSort: { key: "max", dir: -1 },
@@ -9557,18 +9764,15 @@ function drawMarkers(ch, labels) {
     used[row].push([a, b]);
     svgEl("text", { x: right ? X + 4 : X - 4, y: ch.top + 10 + row * 13, class: "ev-label", "text-anchor": right ? "start" : "end" }, ch.g.events).textContent = text;
   }
-  // OutOfMemoryError from the member logs: on every time chart (the lane charts say it in their legend)
-  if (LOG_OOME.length) {
-    const ss = selSet();
-    let lastX = -1e9;
-    for (const o of LOG_OOME) {
-      if (o[0] < state.x0 || o[0] > state.x1 || !ss.has(o[1])) continue;
-      const X = Math.round(ch.sx(o[0])) + 0.5;
-      svgEl("line", { x1: X, x2: X, y1: ch.top, y2: ch.bottom, class: "oomeline" }, ch.g.events);
-      if (labels !== false && X - lastX > 40 && X + 38 <= ch.W - ch.M.r) {
-        svgEl("text", { x: X + 3, y: ch.bottom - 5, class: "oome-label" }, ch.g.events).textContent = "OOME";
-        lastX = X;
-      }
+  // OutOfMemoryError (JVM, native) and failed starts from the member logs, CP Subsystem resets: on every time chart (the
+  // lane charts say it in their legend)
+  let lastEnd = -1e9;
+  for (const [t, k] of markLines()) {
+    const X = Math.round(ch.sx(t)) + 0.5, mk = MARK[k], w = mk[2].length * 6.2;
+    svgEl("line", { x1: X, x2: X, y1: ch.top, y2: ch.bottom, class: mk[0] }, ch.g.events);
+    if (labels !== false && X + 3 > lastEnd + 8 && X + 3 + w <= ch.W - ch.M.r) {
+      svgEl("text", { x: X + 3, y: ch.bottom - 5, class: mk[1] }, ch.g.events).textContent = mk[2];
+      lastEnd = X + 3 + w;
     }
   }
   // thread and heap dumps: a dotted line each (dumps at the same pixel share one), labelled where there is room
@@ -9594,14 +9798,45 @@ function drawMarkers(ch, labels) {
   }
 }
 
+// the lines of OutOfMemoryError, failed starts and CP Subsystem resets: [line class, label class, label, legend, legend key]
+const MARK = { oome: ["oomeline", "oome-label", "OOME", "OutOfMemoryError (member logs)", "key-oome"],
+  noome: ["noomeline", "oome-label noome-label", "native OOME", "NativeOutOfMemoryError (member logs)", "key-noome"],
+  start: ["startline", "oome-label start-label", "start failed", "Member failed to start (member logs)", "key-start"],
+  cpr: ["cprline", "oome-label cpr-label", "CP reset", "CP Subsystem reset", "key-cpr"] };
+// the members a CP Subsystem reset involved; when it is drawn, or (only known as before the diagnostics) listed
+const cprMembers = e => Array.from(new Set([].concat(e.by != null ? [e.by] : [], e.logs, e.ign, e.diag.map(d => d[0])))).sort((a, b) => a - b);
+const cprTime = e => e.t != null ? e.t : e.hi;
+const cprWhen = e => e.before ? "before " + shortTime(e.hi) : e.exact || e.lo === e.hi ? shortTime(cprTime(e)) : "between " + shortTime(e.lo) + " and " + shortTime(e.hi);
+const cprHow = e => e.exact ? "from the member logs" + (e.diag.length ? " and the diagnostics" : "") : "from the diagnostics (ResetCPMemberOp)";
+const cprWho = ms => ms.map(m => MEMBERS[m].label).join(", ");
+const cprDiag = e => e.diag.map(d => MEMBERS[d[0]].label + (d[3] > 1 ? " \u00d7" + d[3] : "")).join(", ");
+const cprText = e => e.before ? "ResetCPMemberOp already counted at the first dump of " + cprDiag(e) + ": a reset before " + shortTime(e.hi) + ", before these diagnostics start" :
+  [e.by != null ? "started by the master " + MEMBERS[e.by].label : "", e.logs.length ? "CP state reset on " + cprWho(e.logs) : "",
+    e.ign.length ? "ignored by " + cprWho(e.ign) : "", e.diag.length ? "ResetCPMemberOp counted on " + cprDiag(e) : "",
+    e.seed != null ? "seed " + e.seed : "", e.exact ? "" : (e.t == null ? "placed by the diagnostics no better than " : "") + cprWhen(e) + ", no log line for it"].filter(x => x).join(" · ");
+// open the tab of an OutOfMemoryError ("oome"), a failed start ("nodefail") or a CP Subsystem reset ("cpr")
+function openMark(go) {
+  if (go === "cpr") { const tab = HASDIAG ? "cp" : "logs-cp"; setTab(tab); setTimeout(() => scrollToCard($("cpr-" + tab)), 0); }
+  else if (go === "oome") { setTab("logs-exceptions"); setTimeout(() => scrollToCard($("oome-card")), 0); }
+  else { state.logCat = "nodefail"; setTab("logs"); setTimeout(() => scrollToCard($("log-lines")), 0); }
+}
+// [t, kind] of those in view, in time order: the ones of the members selected (a CP reset is the whole cluster's)
+function markLines() {
+  const ss = selSet(), out = [];
+  for (const [rows, k] of [[LOG_OOME, "oome"], [LOG_NOOME, "noome"], [NODEFAIL, "start"]])
+    for (const o of rows) if (ss.has(o[1]) && o[0] >= state.x0 && o[0] <= state.x1) out.push([o[0], k]);
+  for (const e of CPRESETS) if (e.t != null && e.t >= state.x0 && e.t <= state.x1) out.push([e.t, "cpr"]);
+  return out.sort((a, b) => a[0] - b[0]);
+}
 // the legend entries of those lines (and of the dumps'), when one is in view
 function oomeLegend(host) {
-  const ss = selSet();
   let any = false;
-  if (LOG_OOME.some(o => ss.has(o[1]) && o[0] >= state.x0 && o[0] <= state.x1)) {
+  const ml = markLines();
+  for (const k of ["oome", "noome", "start", "cpr"]) {
+    if (!ml.some(x => x[1] === k)) continue;
     const it = el("span", "lg lg-static", host);
-    el("span", "key key-oome", it);
-    el("span", null, it, "OutOfMemoryError (member logs)");
+    el("span", "key " + MARK[k][4], it);
+    el("span", null, it, MARK[k][3]);
     any = true;
   }
   if (dumpsInView().length) {
@@ -10598,7 +10833,7 @@ function buildTabs() {
       b.setAttribute("aria-selected", String(state.tab === id));
       cnt.textContent = tabCount(id);
       cnt.classList.toggle("warn", (id === "threads" && STUCK_TOTAL > 0) || (id === "operations" && SAT_TOTAL > 0) ||
-        ((id === "logs" || id === "logs-exceptions") && LOG_OOME.length > 0) || (id === "gc" && GCEV.some(e => e.cat === 3)) ||
+        ((id === "logs" || id === "logs-exceptions") && LOG_OOME.length + LOG_NOOME.length > 0) || (id === "gc" && GCEV.some(e => e.cat === 3)) ||
         (id === "logs-migrations" && MIG.bins.some(b => MIG.kinds[b[0]][0] === "lost")) || (id === "dumps" && DUMPS.some(d => d.k === "thread" && d.deadlock.length)));
     });
     const sec = el("div", "tabsec", $("main"));
@@ -10620,7 +10855,7 @@ function tabCount(id) {
   if (id === "threads") return STUCK_TOTAL ? STUCK_TOTAL + " stuck" : "";
   if (id === "operations") return SAT_TOTAL ? SAT_TOTAL + " saturated" : "";
   if (id === "transfer") return TR_PEERS.length ? String(TR_PEERS.length) : "";
-  if (id === "logs") return LOG_OOME.length ? LOG_OOME.length + " OOME" : "";
+  if (id === "logs") return [LOG_OOME.length ? LOG_OOME.length + " OOME" : "", LOG_NOOME.length ? LOG_NOOME.length + " native OOME" : ""].filter(x => x).join(", ");
   if (id === "gc") { const n = GCEV.filter(e => e.cat === 3).length, h = GCEV.filter(e => e.hum).length; return n ? n + " failure" + (n === 1 ? "" : "s") : h ? h + " humongous" : ""; }
   if (id === "logs-exceptions") return LOGX.length ? String(LOGX.length) : "";
   if (id === "logs-cp") { const n = new Set(LOGCP.filter(e => e[2]).map(e => e[2])).size; return n ? String(n) : ""; }
@@ -11032,6 +11267,25 @@ function buildOverview(sec) {
         "logs-exceptions", "Open the member logs: Exceptions");
       if (oo.length) { k.classList.add("alert"); k.querySelector(".kpi-value").classList.add("bad"); }
     }
+    if (LOG_NOOME.length) {
+      const oo = LOG_NOOME.filter(o => ss.has(o[1]) && inView(o[0])), last = oo[oo.length - 1];
+      const k = linkKpi(kpi(kp, "NativeOutOfMemoryError in " + (LOGCL ? "logs" : "member logs"), fmtInt(oo.length), last ? "native memory full · last: " + MEMBERS[last[1]].label + " at " + shortTime(last[0]) +
+        (oomeReason(last) ? " · " + trimText(oomeReason(last), 70) : "") : "none in this range"), "logs-exceptions", "Open the member logs: Exceptions");
+      if (oo.length) { k.classList.add("alert-native"); k.querySelector(".kpi-value").classList.add("native"); }
+    }
+    if (NODEFAIL.length) {
+      const nf = NODEFAIL.filter(o => ss.has(o[1]) && inView(o[0])), last = nf[nf.length - 1];
+      const k = actKpi(kpi(kp, "Members that failed to start", fmtInt(nf.length), last ? "Node creation failed · last: " + MEMBERS[last[1]].label + " at " + shortTime(last[0]) +
+        (last[2] ? " · " + trimText(nodefailCause(last[2]), 70) : "") : "none in this range"),
+        "List them on the member logs Overview", () => { state.logCat = "nodefail"; setTab("logs"); setTimeout(() => scrollToCard($("log-lines")), 0); });
+      if (nf.length) k.querySelector(".kpi-value").classList.add("warnv");
+    }
+    if (CPRESETS.length) {
+      const rs = CPRESETS.filter(e => inView(cprTime(e))), last = rs[rs.length - 1];
+      const k = linkKpi(kpi(kp, "CP Subsystem resets", fmtInt(rs.length), last ? "last: " + cprWhen(last) + (last.by != null ? " by " + MEMBERS[last.by].label : "") + " · " + cprHow(last) : "none in this range"),
+        HASDIAG ? "cp" : "logs-cp", "Open the CP Subsystem tab: the resets");
+      if (rs.length) k.querySelector(".kpi-value").classList.add("cprv");
+    }
     if (HASLOGS && MIG.bins.some(b => MIG.kinds[b[0]][0] === "lost")) {
       const lost = migLost(), last = lost[lost.length - 1], parts = new Set();
       for (const e of lost) { const m = LOST_PART_RE.exec(e[4]); if (m) parts.add(+m[1]); }
@@ -11116,24 +11370,33 @@ function buildOverview(sec) {
         " waiting to be written · peak " + fmtBytes(r.max) + " at " + shortTime(r.tmax) + (r.gone ? " · then the connection closed" : "") +
         (h ? " · in the heap dump at " + shortTime(DUMPS[h[0]].t) + ": " + fmtInt(DUMPS[h[0]].lv.queues[h[1]].n) + " messages queued to it" : "") });
     });
+    // OutOfMemoryError (JVM, native) and failed starts from the member logs, CP Subsystem resets
+    let nmk = 0;
+    const mark = (t, kind, text, seen, go, lv) => { groups.push({ t, kind, text, seen, go, lv }); nmk++; };
+    for (const o of LOG_OOME) if (ss.has(o[1]) && inView(o[0])) mark(o[0], "OutOfMemoryError", trimText(oomeText(o), 240), [o[1]], "oome", "E");
+    for (const o of LOG_NOOME) if (ss.has(o[1]) && inView(o[0])) mark(o[0], "NativeOutOfMemoryError", trimText(oomeText(o), 240), [o[1]], "oome", "N");
+    for (const o of NODEFAIL) if (ss.has(o[1]) && inView(o[0])) mark(o[0], "Member failed to start", "Node creation failed" + (o[2] ? ": " + trimText(nodefailCause(o[2]), 200) : ""), [o[1]], "nodefail", "W");
+    for (const e of CPRESETS) if (inView(cprTime(e))) mark(cprTime(e), "CP Subsystem reset", cprText(e), cprMembers(e), "cpr", "C");
     groups.sort((a, b) => a.t - b.t);
-    const ndp = groups.length - nev - nwq;
+    const ndp = groups.length - nev - nwq - nmk;
     evNote.textContent = [nev ? fmtInt(nev) + " membership, lifecycle and version events · the Cluster tab lists every event" : "",
       ndp ? fmtInt(ndp) + " thread or heap dump" + (ndp === 1 ? "" : "s") + ": click one to open it" : "",
-      nwq ? fmtInt(nwq) + " connection" + (nwq === 1 ? "" : "s") + " whose write queue went over " + fmtBytes(WQ.thr[1]) + ": click one for the Network tab" : ""].filter(x => x).join(" · ");
+      nwq ? fmtInt(nwq) + " connection" + (nwq === 1 ? "" : "s") + " whose write queue went over " + fmtBytes(WQ.thr[1]) + ": click one for the Network tab" : "",
+      nmk ? fmtInt(nmk) + " OutOfMemoryError, failed start and CP reset row" + (nmk === 1 ? "" : "s") + ": click one for its tab" : ""].filter(x => x).join(" · ");
     if (!groups.length) { el("div", "empty-note", wrap, "No membership or lifecycle events in this range."); return; }
     const t = el("table", null, wrap), hr = el("tr", null, el("thead", null, t));
     ["Time", "Event", "Details", "Seen by"].forEach(h => el("th", null, hr, h));
     const tb = el("tbody", null, t);
     for (const g of groups.slice(0, 200)) {
-      const tr = el("tr", g.dump != null || g.wq != null ? "click" : null, tb);
-      el("td", "num", tr, shortTime(g.t)); el("td", (g.dump != null && dumpAlert(DUMPS[g.dump])) || g.wq != null ? "lvl-E" : null, tr, g.kind); el("td", "wide", tr, g.text);
+      const tr = el("tr", g.dump != null || g.wq != null || g.go ? "click" : null, tb);
+      el("td", "num", tr, shortTime(g.t)); el("td", (g.dump != null && dumpAlert(DUMPS[g.dump])) || g.wq != null ? "lvl-E" : g.lv ? "lvl-" + g.lv : null, tr, g.kind); el("td", "wide", tr, g.text);
       const sm = g.seen.filter(isMember);
       el("td", "wide", tr, g.dump != null && !g.seen.length ? "not matched to a member" : sm.length === NDIAG && NDIAG > 1 && sm.length === g.seen.length ? "all members"
         : sm.length === NDIAG && NDIAG > 1 ? "all members, " + g.seen.filter(m => !isMember(m)).map(m => MEMBERS[m].label).join(", ") : g.seen.map(m => MEMBERS[m].label).join(", "));
-      if (g.dump != null || g.wq != null) {
-        const go = () => g.dump != null ? openDump(g.dump) : openWq(g.wq);
-        tr.tabIndex = 0; tr.title = g.dump != null ? "Open it on the Dumps tab" : "Open it on the Network tab";
+      if (g.dump != null || g.wq != null || g.go) {
+        const go = () => g.dump != null ? openDump(g.dump) : g.wq != null ? openWq(g.wq) : openMark(g.go);
+        tr.tabIndex = 0; tr.title = g.dump != null ? "Open it on the Dumps tab" : g.wq != null ? "Open it on the Network tab" :
+          g.go === "cpr" ? "Open the CP Subsystem tab" : g.go === "oome" ? "Open the member logs: Exceptions" : "Open the member logs: Overview";
         tr.addEventListener("click", go);
         tr.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); } });
       }
@@ -13080,15 +13343,44 @@ function wanConnections(sec) {
   };
   tabUpdaters.push(Object.assign(render, { tab: "wan" }));
 }
+// CP Subsystem resets, on both CP Subsystem tabs: one row each
+function cpResetsCard(sec, tab) {
+  if (!CPRESETS.length) return;
+  const card = el("section", "card cpr-card", sec), cap = el("div", "cap", card);
+  card.id = "cpr-" + tab;
+  el("h3", null, cap, "CP Subsystem resets");
+  const note = el("span", "note", cap);
+  el("p", "lead", card, "A reset (CPSubsystemManagementService.reset(): from Management Center, the REST API or code, on the master) wipes the CP Subsystem of every member, its CP groups, sessions and CP data structures, " +
+    "and starts it again as on a new cluster: it is meant for when the METADATA group has lost its majority. The master logs \u201cResetting CP Subsystem with groupId seed\u201d and each member \u201cLocal CP state is reset\u201d; " +
+    "the master sends ResetCPMemberOp to the other members, so their OperationsProfiler counts it (not the master's). From the diagnostics alone, a reset is placed between two profiler dumps.");
+  const wrap = el("div", "table-wrap", card);
+  const render = () => {
+    clear(wrap);
+    const rows = CPRESETS.filter(e => inView(cprTime(e)));
+    note.textContent = fmtInt(rows.length) + " in this range" + (rows.length < CPRESETS.length ? " of " + fmtInt(CPRESETS.length) : "");
+    sortableTable(wrap, [
+      { key: "t0", label: "When", num: true, val: e => cprTime(e), fmt: e => cprWhen(e), lv: () => "C" },
+      { key: "src", label: "Seen in", val: e => e.exact ? (e.diag.length ? "logs and diagnostics" : "member logs") : "diagnostics" },
+      { key: "by", label: "Started by", val: e => e.by != null ? MEMBERS[e.by].label : "\u2013", title: () => "the master that logged \u201cResetting CP Subsystem\u201d" },
+      { key: "lg", label: "CP state reset (logs)", val: e => (cprWho(e.logs) || "\u2013") + (e.ign.length ? " · ignored by " + cprWho(e.ign) : ""), cls: "wrapcell" },
+      { key: "dg", label: "ResetCPMemberOp counted (diagnostics)", val: e => cprDiag(e) || "\u2013", cls: "wrapcell",
+        title: e => e.diag.map(d => MEMBERS[d[0]].label + ": " + (d[1] == null ? "at its first dump, " + shortTime(d[2]) : "between its dumps at " + shortTime(d[1]) + " and " + shortTime(d[2]))).join("\n") },
+      { key: "sd", label: "Seed", val: e => e.seed != null ? String(e.seed) : "\u2013" }
+    ], rows, state.cprSort, render, null, "No CP Subsystem reset in this range.");
+  };
+  tabUpdaters.push(Object.assign(render, { tab }));
+}
 function buildCp(sec) {
   if (!hasTab("cp", isCpOp)) {
     el("p", "lead", sec, "No CP Subsystem metrics or CP operations in these files: the CP Subsystem isn't enabled on these members (cp-member-count 0), or its metrics aren't in the diagnostics.");
+    cpResetsCard(sec, "cp");
     return;
   }
   const cpMetrics = D.metrics.some(r => r.c === "cp") || D.static.some(r => r.c === "cp") || D.flat.some(r => r.c === "cp");
   el("p", "lead", sec, cpMetrics
     ? "CP Subsystem: Raft groups (term, commits, log, snapshots, leader elections), CP members, sessions and CP data structures, and the latency of the CP operations. Every CP member of a group reports that group, so Lines: By name shows one line per Raft group or CP object with the highest value across members."
     : "No CP Subsystem metrics in these files, only the CP operations the profilers saw.");
+  cpResetsCard(sec, "cp");
   const groups = cpGroups();
   if (groups.length > 1) {
     const lab = el("label", "ctl", ctxRow("cp"));
@@ -13606,17 +13898,35 @@ function stepRuns(pts, end) {
 
 /* ---------- Member logs: Overview, Health monitor, Exceptions, CP Subsystem */
 const LOGS = D.logs;
-// the notable kinds of lines, then the other errors and warnings (exported apart: ocats, oevents, oevbins, osampled)
-const LOGCATS = HASLOGS ? LOGS.cats.concat(LOGS.ocats || []) : [];
-const LOGEVBINS = HASLOGS ? LOGS.evbins.concat(LOGS.oevbins || []) : [];
-const LOGEV = (() => {                  // both lists of lines, in time order
-  if (!HASLOGS) return [];
-  const a = LOGS.events, b = LOGS.oevents || [], out = [];
-  let i = 0, j = 0;
-  while (i < a.length || j < b.length)
-    out.push(j >= b.length || (i < a.length && (a[i][0] < b[j][0] || (a[i][0] === b[j][0] && a[i][1] <= b[j][1]))) ? a[i++] : b[j++]);
-  return out;
+// the notable kinds of lines, then the other errors and warnings (exported apart: ocats, oevents, oevbins, osampled); the
+// OutOfMemoryError lines and the failed starts from their own lists (OOMES, NODEFAIL): the JVM's under "oome", the native
+// ones and the failed starts under kinds of their own, listed right after it
+const OOME_CI = HASLOGS ? LOGS.cats.findIndex(c => c[0] === "oome") : -1;
+const LOGCATS = HASLOGS ? LOGS.cats.map(c => c[0] === "oome" ? ["oome", "OutOfMemoryError", c[2]] : c).concat(LOGS.ocats || [],
+  [["noome", "NativeOutOfMemoryError", 2], ["nodefail", "Member failed to start", 1], ["cpreset", "CP Subsystem reset", 1]]) : [];
+const NOOME_CI = LOGCATS.findIndex(c => c[0] === "noome"), NODEFAIL_CI = LOGCATS.findIndex(c => c[0] === "nodefail"),
+  CPRESET_CI = LOGCATS.findIndex(c => c[0] === "cpreset");
+const catRank = ci => ci === NOOME_CI ? OOME_CI + 0.1 : ci === NODEFAIL_CI ? OOME_CI + 0.2 : ci === CPRESET_CI ? OOME_CI + 0.3 : ci;
+const OOME_ROWS = (() => {              // [t, member, kind, level, logger, text], as the other lines
+  const lg = x => x ? x.slice(x.lastIndexOf(".") + 1) : "";
+  return OOMES.filter(o => o[5] !== "start").map(o => [o[0], o[1], o[5] === "native" ? NOOME_CI : OOME_CI, o[6], lg(o[3]), o[4]])
+    .concat(NODEFAIL.map(o => [o[0], o[1], NODEFAIL_CI, o[5], lg(o[3]), o[4]]), (LOGS && LOGS.cpreset || []).map(o => [o[0], o[1], CPRESET_CI, o[2], lg(o[3]), o[4]]));
 })();
+// time bins of lines: [kind, member, count, [[t, n]...]]
+function rowBins(rows) {
+  const by = new Map();
+  for (const r of rows) {
+    let e = by.get(r[2] + "|" + r[1]);
+    if (!e) { e = [r[2], r[1], 0, new Map()]; by.set(r[2] + "|" + r[1], e); }
+    e[2]++;
+    const s = Math.floor(r[0] / 1000) * 1000;
+    e[3].set(s, (e[3].get(s) || 0) + 1);
+  }
+  return Array.from(by.values()).map(e => [e[0], e[1], e[2], Array.from(e[3].entries()).sort((a, b) => a[0] - b[0])]);
+}
+const LOGEVBINS = HASLOGS ? LOGS.evbins.filter(b => b[0] !== OOME_CI).concat(LOGS.oevbins || [], rowBins(OOME_ROWS)) : [];
+const LOGEV = HASLOGS ? LOGS.events.filter(e => e[2] !== OOME_CI).concat(LOGS.oevents || [], OOME_ROWS).map((e, i) => [e, i])
+  .sort((a, b) => a[0][0] - b[0][0] || a[0][1] - b[0][1] || a[1] - b[1]).map(x => x[0]) : [];      // all of them, in time order
 const LVL_NAME = { E: "ERROR", W: "WARN", I: "INFO", D: "DEBUG" };
 const cssVar = (name, dflt) => getComputedStyle(root).getPropertyValue(name).trim() || dflt;
 const warnColor = () => cssVar("--warn", "#c98500");
@@ -13747,7 +14057,7 @@ function catRows() {
     r.per.set(mi, (r.per.get(mi) || 0) + binsInView(bins));
   }
   for (const r of by.values()) { r.n = 0; for (const v of r.per.values()) r.n += v; }
-  return Array.from(by.values()).filter(r => r.n > 0).sort((a, b) => a.ci - b.ci);
+  return Array.from(by.values()).filter(r => r.n > 0).sort((a, b) => catRank(a.ci) - catRank(b.ci));
 }
 const perText = r => Array.from(r.per.entries()).filter(x => x[1]).map(x => MEMBERS[x[0]].label + (r.per.size > 1 ? " " + fmtInt(x[1]) : "")).join(", ");
 // a KPI tile that picks something further down the page
@@ -13847,8 +14157,20 @@ function buildLogsOverview(sec) {
     const ss = selSet();
     const oo = LOG_OOME.filter(o => ss.has(o[1]) && inView(o[0]));
     const last = oo[oo.length - 1];
-    const k1 = linkKpi(kpi(kp, "Out of memory errors", fmtInt(oo.length), last ? (last[2] || "OutOfMemoryError") + " · " + MEMBERS[last[1]].label + " at " + shortTime(last[0]) : "no OutOfMemoryError"), "logs-exceptions", "Open the Exceptions tab");
+    const k1 = linkKpi(kpi(kp, "OutOfMemoryError", fmtInt(oo.length), last ? (last[2] || "OutOfMemoryError") + " · " + MEMBERS[last[1]].label + " at " + shortTime(last[0]) : "none: the JVM's heap, metaspace, threads..."), "logs-exceptions", "Open the Exceptions tab");
     if (oo.length) { k1.classList.add("alert"); k1.querySelector(".kpi-value").classList.add("bad"); }
+    if (LOG_NOOME.length) {                 // Hazelcast's native (High-Density) memory
+      const no = LOG_NOOME.filter(o => ss.has(o[1]) && inView(o[0])), nl = no[no.length - 1];
+      const k = linkKpi(kpi(kp, "NativeOutOfMemoryError", fmtInt(no.length), nl ? trimText(oomeReason(nl) || "native memory full", 70) + " · " + MEMBERS[nl[1]].label + " at " + shortTime(nl[0]) : "none in this range"),
+        "logs-exceptions", "Open the Exceptions tab");
+      if (no.length) { k.classList.add("alert-native"); k.querySelector(".kpi-value").classList.add("native"); }
+    }
+    if (NODEFAIL.length) {                  // "Node creation failed": the member did not start
+      const nf = NODEFAIL.filter(o => ss.has(o[1]) && inView(o[0])), fl = nf[nf.length - 1];
+      const k = actKpi(kpi(kp, "Failed starts", fmtInt(nf.length), fl ? "Node creation failed · " + MEMBERS[fl[1]].label + " at " + shortTime(fl[0]) + (fl[2] ? " · " + trimText(nodefailCause(fl[2]), 70) : "") : "none in this range"),
+        "List them below", () => { state.logCat = "nodefail"; update(); scrollToCard($("log-lines")); });
+      if (nf.length) k.querySelector(".kpi-value").classList.add("warnv");
+    }
     let nx = 0, kinds = 0;
     for (const g of LOGX) { const n = excInView(g); nx += n; if (n) kinds++; }
     linkKpi(kpi(kp, "Exceptions", fmtInt(nx), fmtInt(kinds) + " kind" + (kinds === 1 ? "" : "s") + " · see Exceptions"), "logs-exceptions", "Open the Exceptions tab");
@@ -13859,7 +14181,7 @@ function buildLogsOverview(sec) {
     const k4 = kpi(kp, "Warnings", fmtInt(we), "WARN and WARNING lines" + (we ? " · by message below" : ""));
     if (we) actKpi(k4, "List them by message below", () => pickLevel("W"));
     for (const r of catRows()) {
-      if (r.sev < 1 || r.key === "oome" || r.key === "error" || r.key === "warning") continue;
+      if (r.sev < 1 || ["oome", "noome", "nodefail", "cpreset", "error", "warning"].indexOf(r.key) >= 0) continue;     // tiles of their own
       const k = actKpi(kpi(kp, r.label, fmtInt(r.n), perText(r)), "List these lines below", () => { state.logCat = r.key; update(); scrollToCard($("log-lines")); });
       if (r.sev >= 2) { k.classList.add("alert"); k.querySelector(".kpi-value").classList.add("bad"); }
     }
@@ -13903,7 +14225,8 @@ function buildLogsOverview(sec) {
     const ss = selSet(), q = findQ();
     const counts = new Map(catRows().map(r => [r.key, r.n]));
     if (state.logCat !== "all" && !counts.get(state.logCat)) state.logCat = "all";
-    for (const [k, label] of [["all", "All"]].concat(LOGCATS.filter(c => counts.get(c[0])).map(c => [c[0], c[1]]))) {
+    const kinds = LOGCATS.map((c, i) => [c, i]).filter(x => counts.get(x[0][0])).sort((a, b) => catRank(a[1]) - catRank(b[1]));
+    for (const [k, label] of [["all", "All"]].concat(kinds.map(x => [x[0][0], x[0][1]]))) {
       const b = el("button", null, chips, label + (k !== "all" ? " " + fmtInt(counts.get(k)) : ""));
       b.type = "button"; b.setAttribute("aria-pressed", String(state.logCat === k));
       b.addEventListener("click", () => { state.logCat = k; update(); });
@@ -14029,9 +14352,10 @@ function excLegend(host) {
 function buildLogsExceptions(sec) {
   logBanner(sec, "exceptions");
   if (!LOGX.length) { el("p", "lead", sec, "No exception in these logs."); return; }
-  el("p", "lead", sec, "Every line that names an exception, in its message or its stack trace, grouped by exception class and root cause (the last 'Caused by'): one row each, however many times it was logged. OutOfMemoryError is listed on its own first.");
+  el("p", "lead", sec, "Every line that names an exception, in its message or its stack trace, grouped by exception class and root cause (the last 'Caused by'): one row each, however many times it was logged. OutOfMemoryError and NativeOutOfMemoryError are listed on their own first.");
   const kp = el("div", "kpis", sec);
   const oomeCard = el("section", "card alert", sec);
+  oomeCard.id = "oome-card";
   const renderK = () => {
     clear(kp); clear(oomeCard);
     const ss = selSet();
@@ -14041,22 +14365,33 @@ function buildLogsExceptions(sec) {
     kpi(kp, "Exception kinds", fmtInt(kinds), "class and root cause, in view");
     kpi(kp, "Occurrences", fmtInt(n), "lines that name an exception");
     kpi(kp, "Members", fmtInt(mem.size), "with an exception in view");
-    const oo = LOG_OOME.filter(o => ss.has(o[1]) && inView(o[0]));
-    const k = kpi(kp, "Out of memory errors", fmtInt(oo.length), oo.length ? "listed below" : "no OutOfMemoryError");
+    const oo = LOG_OOME.filter(o => ss.has(o[1]) && inView(o[0])), no = LOG_NOOME.filter(o => ss.has(o[1]) && inView(o[0]));
+    const k = kpi(kp, "OutOfMemoryError", fmtInt(oo.length), oo.length ? "listed below" : "none: the JVM's heap, metaspace, threads...");
     if (oo.length) { k.classList.add("alert"); k.querySelector(".kpi-value").classList.add("bad"); }
-    oomeCard.hidden = !oo.length;
-    if (!oo.length) return;
+    if (LOG_NOOME.length) {
+      const kn = kpi(kp, "NativeOutOfMemoryError", fmtInt(no.length), no.length ? "native memory full · listed below" : "none in this range");
+      if (no.length) { kn.classList.add("alert-native"); kn.querySelector(".kpi-value").classList.add("native"); }
+    }
+    oomeCard.hidden = !oo.length && !no.length;
+    if (oomeCard.hidden) return;
+    oomeCard.classList.toggle("alert", oo.length > 0);
+    oomeCard.classList.toggle("alert-native", !oo.length);
     const cap = el("div", "cap", oomeCard);
-    el("h3", null, cap, "OutOfMemoryError");
-    el("span", "note", cap, fmtInt(oo.length) + " in view · a member that ran out of memory should be restarted: what it was doing when the error hit may be half done");
+    el("h3", null, cap, oo.length && no.length ? "OutOfMemoryError and NativeOutOfMemoryError" : oo.length ? "OutOfMemoryError" : "NativeOutOfMemoryError");
+    el("span", "note", cap, fmtInt(oo.length + no.length) + " in view");
+    const notes = el("ul", "notes", oomeCard);
+    if (oo.length) el("li", null, notes, "OutOfMemoryError (the JVM's heap, metaspace, threads...): a member that ran out of memory should be restarted, what it was doing when the error hit may be half done.");
+    if (no.length) el("li", null, notes, "NativeOutOfMemoryError: the member's native (High-Density) memory was full. What needed more of it failed; the member itself goes on.");
+    if (OOMES.some(o => o[5] === "start")) el("li", null, notes, "A NativeOutOfMemoryError (or another error) while a member starts, after “Node creation failed”, is with the failed starts on the Overview: that member did not start.");
     const w = el("div", "table-wrap", oomeCard);
     sortableTable(w, [
       { key: "t0", label: "Time", num: true, val: o => o[0], fmt: o => shortTime(o[0]) },
       { key: "m", label: "Member", val: o => MEMBERS[o[1]].label },
-      { key: "r", label: "Reason", val: o => o[2] || "(none given)", cls: "lvl-E" },
+      { key: "k", label: "Kind", val: o => o[5] === "native" ? "native" : "JVM" },
+      { key: "r", label: "Reason", val: o => oomeReason(o) || "(none given)", cls: "wrapcell", lv: o => o[5] === "native" ? "N" : "E" },
       { key: "lg", label: "Logger", val: o => shortCls(o[3]), title: o => o[3] },
       { key: "x", label: "Line", val: o => o[4], cls: "msg" }
-    ], oo, SORTS.oome, renderK, null, "");
+    ], oo.concat(no), SORTS.oome, renderK, null, "");
   };
   tabUpdaters.push(Object.assign(renderK, { tab: "logs-exceptions" }));
   const tl = addPanel("logs-exceptions", sec, { title: "When exceptions were logged", height: 120, noTable: true, render: p => {
@@ -14119,9 +14454,10 @@ const CP_KIND_NAME = { leader: "became leader", demote: "stepped down", election
   newterm: "new term", vote: "vote", status: "status", group: "group", session: "session created", sessionend: "session ended", sessionother: "session",
   restore: "persistence", members: "CP members",
   rebalance: "leadership rebalance", snapshot: "group members", problem: "problem", other: "other" };
-const CP_CHIPS = [["all", "All"], ["elect", "Elections"], ["lead", "Leaders"], ["group", "Groups"], ["session", "Sessions"],
+const CP_CHIPS = [["all", "All"], ["reset", "Resets"], ["elect", "Elections"], ["lead", "Leaders"], ["group", "Groups"], ["session", "Sessions"],
   ["restore", "Persistence"], ["members", "CP members"], ["problem", "Warnings and errors"], ["other", "Other"]];
-const cpChipOf = e => e[5] === "W" || e[5] === "E" || e[3] === "problem" ? "problem" :
+const CP_RESET_LINE = /Resetting CP Subsystem with groupId seed|Local CP state is reset with groupId seed|Ignoring reset request/;
+const cpChipOf = e => CP_RESET_LINE.test(e[6]) ? "reset" : e[5] === "W" || e[5] === "E" || e[3] === "problem" ? "problem" :
   ({ prevote: "elect", election: "elect", vote: "elect", newterm: "elect", noleader: "elect", leader: "lead", setleader: "lead", snapshot: "lead", demote: "lead",
     group: "group", status: "group", session: "session", sessionend: "session", sessionother: "session", restore: "restore", members: "members",
     rebalance: "members" })[e[3]] || "other";
@@ -14131,7 +14467,7 @@ const ROLE_COLOR = { LEADER: () => cssVar("--accent", "#2a78d6"), CANDIDATE: () 
 const roleColor = role => (ROLE_COLOR[role] || grey)();
 function buildLogsCp(sec) {
   logBanner(sec, "CP Subsystem");
-  if (!LOGCP.length) { el("p", "lead", sec, "No CP Subsystem line in these logs: the CP Subsystem is not enabled (cp-member-count 0), or its loggers are filtered out."); return; }
+  if (!LOGCP.length) { el("p", "lead", sec, "No CP Subsystem line in these logs: the CP Subsystem is not enabled (cp-member-count 0), or its loggers are filtered out."); cpResetsCard(sec, "logs-cp"); return; }
   el("p", "lead", sec, "What the CP Subsystem logged: its Raft groups and each member's role in them (from the 'CP Group Members' lines and the election lines), terms, elections, sessions and persistence. Each member logs its own view of each group.");
   const kp = el("div", "kpis", sec);
   const cpView = () => { const ss = selSet(); return LOGCP.filter(e => ss.has(e[1]) && inView(e[0])); };
@@ -14152,8 +14488,15 @@ function buildLogsCp(sec) {
     if (bad.some(e => e[5] === "E")) k.querySelector(".kpi-value").classList.add("bad");
     const took = rows.filter(e => e[3] === "restore" && /Took\(ms\)/.test(e[6])).map(e => +(/Took\(ms\): (\d+)/.exec(e[6]) || [0, 0])[1]);
     if (took.length) kpi(kp, "Persistence restores", fmtInt(took.length), "longest took " + fmtMs(Math.max(...took)));
+    if (CPRESETS.length) {
+      const rs = CPRESETS.filter(e => inView(cprTime(e))), last = rs[rs.length - 1];
+      const kr = actKpi(kpi(kp, "CP Subsystem resets", fmtInt(rs.length), last ? "last: " + cprWhen(last) + (last.by != null ? " by " + MEMBERS[last.by].label : "") : "none in this range"),
+        "List them below", () => scrollToCard($("cpr-logs-cp")));
+      if (rs.length) kr.querySelector(".kpi-value").classList.add("cprv");
+    }
   };
   tabUpdaters.push(Object.assign(renderK, { tab: "logs-cp" }));
+  cpResetsCard(sec, "logs-cp");
   if (LOGS.roles.length) {
     const lanes = addPanel("logs-cp", sec, { title: "Raft roles, as each member logged them", height: 140, noTable: true, render: renderCpRoles });
     lanes.fixed = true;
@@ -14195,7 +14538,7 @@ function buildLogsCp(sec) {
       { key: "t0", label: "Time", num: true, val: e => e[0], fmt: e => shortTime(e[0]) },
       { key: "m", label: "Member", val: e => MEMBERS[e[1]].label },
       { key: "g", label: "Group", val: e => e[2] || "–" },
-      { key: "k", label: "What", val: e => CP_KIND_NAME[e[3]] || e[3], lv: e => e[5] },
+      { key: "k", label: "What", val: e => CP_RESET_LINE.test(e[6]) ? "CP Subsystem reset" : CP_KIND_NAME[e[3]] || e[3], lv: e => CP_RESET_LINE.test(e[6]) ? "C" : e[5] },
       { key: "tm", label: "Term", num: true, val: e => e[4] == null ? -1 : e[4], fmt: e => e[4] == null ? "" : fmtInt(e[4]) },
       { key: "x", label: "Line", val: e => e[6], cls: "msg" }
     ], rows, SORTS.cp, render, null, "No CP line in this selection.");

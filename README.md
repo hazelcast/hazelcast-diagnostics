@@ -27,7 +27,8 @@ open out/report.html            # or xdg-open on Linux, or double-click the file
 
 The input folder is searched recursively. Files that are neither diagnostics, member or client logs, GC logs, thread
 dumps nor heap dumps are skipped and listed. The console prints a summary with the members, the time range, stuck
-threads, saturated executors, slow operations, OutOfMemoryErrors, GC pauses, the dumps and more.
+threads, saturated executors, slow operations, OutOfMemoryErrors (the JVM's and the native ones), failed starts, CP
+Subsystem resets, GC pauses, the dumps and more.
 
 ```bash
 # only two members, and one hour
@@ -239,6 +240,37 @@ Clicking a row gives the object addresses and the OQL to continue in Eclipse MAT
 retained sizes and paths to GC roots still need it. Sizes here are shallow. In a client's heap dump the same check
 shows its requests queued to the members.
 
+### OutOfMemoryError, failed starts and CP Subsystem resets
+
+Each is a vertical line on every time chart of both sources, labelled, in its own colour, and a row of *What happened*
+on the Overview (click it for its tab). The Overview has a tile for each kind found.
+
+| Line | What it is | From |
+|---|---|---|
+| red, dashed: *OOME* | `java.lang.OutOfMemoryError` (heap, GC overhead, metaspace, threads...): restart the member, what it was doing may be half done | member logs |
+| magenta, dashed: *native OOME* | Hazelcast's `NativeOutOfMemoryError`: the member's native (High-Density) memory was full. What needed more of it failed; the member goes on | member logs |
+| amber, dotted: *start failed* | `Node creation failed`: the member did not start, whatever the cause (a `NativeOutOfMemoryError` from the free physical memory check, a configuration or licence error...). Not counted as an OutOfMemoryError | member logs |
+| teal: *CP reset* | A CP Subsystem reset | member logs, diagnostics |
+
+A CP Subsystem reset (`CPSubsystemManagementService.reset()`, from Management Center, the REST API or code) runs on the
+master and wipes the CP Subsystem of every member. In the member logs, the master writes
+`Resetting CP Subsystem with groupId seed: N` and every member `Local CP state is reset with groupId seed: N`: one reset
+per seed, at the master's line. In the diagnostics, the master sends `ResetCPMemberOp` to every other member, and their
+OperationsProfiler lists it once it has run, counted since the member started:
+
+```
+com.hazelcast.cp.internal.operation.ResetCPMemberOp[
+        count=1
+        totalTime(us)=16,442
+        ...
+```
+
+A count that went up between two dumps places a reset between them; the members whose counts overlap in time make one
+reset, drawn at the first dump that has it, and one within 2 minutes of a reset in the logs is that one. The master runs
+the reset itself and never lists `ResetCPMemberOp`. A count already there at a member's first dump is a reset from before
+these diagnostics: listed, not drawn. Both CP Subsystem tabs list every reset, with when it happened, how it is known,
+the master, the members and the seed.
+
 ### Outbound write queues (diagnostics)
 
 What a member has not written to a connection yet waits in that connection's outbound queue. The metrics give it per
@@ -288,7 +320,7 @@ and so on), **Find**, the time range and the theme.
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | Members and restarts, membership changes, slow executions, slow operations, stuck threads, saturated executors, outbound write queues, OutOfMemoryErrors, longest GC pause, heap use, late heartbeats, thread and heap dumps (Hazelcast calls never woken, large values), and what happened when |
+| **Overview** | Members and restarts, membership changes, slow executions, slow operations, stuck threads, saturated executors, outbound write queues, OutOfMemoryError and NativeOutOfMemoryError, members that failed to start, CP Subsystem resets, longest GC pause, heap use, late heartbeats, thread and heap dumps (Hazelcast calls never woken, large values), and what happened when |
 | **Latency** | From the operation and invocation profilers: calls per latency group, average and max latency, when each operation was slow, and a table per operation and member. You set the latency groups and the slow threshold, from 1 ms to over 8 s |
 | **Slow operations** | What the slow operation detector reported: each slow invocation once, as a bar from its start to its end, with its stack trace and details. Invocations still running are marked |
 | **Invocations** | From the invocation sampler: how many invocations each member was waiting on at each sample, by operation, and how many of them for longer than the slow threshold; every invocation listed as slow, once, with its data structure, partition, target and how long it stayed pending, and which ones went past their call timeout; the partitions with the most (and their partition thread on the target). Only when the sampler is on |
@@ -303,7 +335,7 @@ and so on), **Find**, the time range and the theme.
 | **System** | Heap, GC time from the metrics, CPU, load, threads, file descriptors, memory |
 | **GC** | From the GC logs: every pause as a dot (young and mixed; remark, cleanup and others; caused by a humongous allocation), full GCs and evacuation failures, GCs caused by humongous allocations over time, humongous regions, heap after GC, time in pauses, the longest pauses and the GC log files |
 | **Cluster** | Cluster size as each member saw it, member list changes and every event |
-| **CP Subsystem** | Raft groups (term, commits, log, snapshots, leader elections), CP members, CP objects (AtomicLong, AtomicReference, FencedLock, semaphore, CountDownLatch, CPMap, sessions) and CP operations. One CP group can be picked |
+| **CP Subsystem** | The CP Subsystem resets; Raft groups (term, commits, log, snapshots, leader elections), CP members, CP objects (AtomicLong, AtomicReference, FencedLock, semaphore, CountDownLatch, CPMap, sessions) and CP operations. One CP group can be picked |
 | **Configuration** | From the BuildInfo, SystemProperties and ConfigProperties sections: Hazelcast and Java versions, OS, heap and GC per member, and every Hazelcast property, system property and JVM argument side by side, with what differs between the members and what changed at a restart |
 | **Other** | Every metric that fits none of the other tabs |
 
@@ -313,17 +345,21 @@ When member logs (or client logs) are found, a *Source* switch adds these tabs:
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | Warnings and errors over time; every one of them grouped by message (*Errors and warnings by message*, which the *Errors* and *Warnings* tiles open): the lines of one level and logger whose text is the same but for its numbers, ids and addresses are one kind, with its count per member, first and last time, its exception (linked to the Exceptions tab) and some of its lines as they are; and the lines that matter: OutOfMemoryError, partitions lost (`partitionId=N is completely lost!`), WAN replication problems (event queue full and events dropped, failures, warnings and errors of the WAN classes), thread starvation and clock leaps, clock jumps, suspected members, split-brain protection failures, slow and delayed operations, closed connections, lifecycle and membership, then the other errors and warnings. Lost partitions and WAN problems are also on the diagnostics Overview, and WAN problems on the WAN tab |
+| **Overview** | Warnings and errors over time; every one of them grouped by message (*Errors and warnings by message*, which the *Errors* and *Warnings* tiles open): the lines of one level and logger whose text is the same but for its numbers, ids and addresses are one kind, with its count per member, first and last time, its exception (linked to the Exceptions tab) and some of its lines as they are; and the lines that matter: OutOfMemoryError, NativeOutOfMemoryError, failed starts (`Node creation failed`), CP Subsystem resets, partitions lost (`partitionId=N is completely lost!`), WAN replication problems (event queue full and events dropped, failures, warnings and errors of the WAN classes), thread starvation and clock leaps, clock jumps, suspected members, split-brain protection failures, slow and delayed operations, closed connections, lifecycle and membership, then the other errors and warnings. Lost partitions and WAN problems are also on the diagnostics Overview, and WAN problems on the WAN tab |
 | **Health monitor** | The HealthMonitor lines, charted |
-| **Exceptions** | Every exception, grouped by class and root cause, over time, with the stack trace of the first one |
+| **Exceptions** | Every exception, grouped by class and root cause, over time, with the stack trace of the first one; OutOfMemoryError and NativeOutOfMemoryError first, every one of them listed |
 | **Migrations** | What the master logged about migrations: each migration plan (`Repartitioning cluster data`), its progress (`Remaining migration tasks`) and how it ended (completed, or failed or aborted and planned again), how long it took; lost partitions, failed migrations and promotions, and partition table changes |
-| **CP Subsystem** | CP groups, Raft roles and terms, elections, sessions and persistence, from the log lines |
+| **CP Subsystem** | CP groups, Raft roles and terms, elections, sessions, persistence and resets, from the log lines |
 
 ## How the numbers are read
 
 - **Counters** that only grow, such as `map.getCount` or `tcp.bytesReceived`, are charted as a rate per second
   between two dumps of the same lifetime. A drop, from a restart, is skipped rather than drawn as a negative rate.
 - **Sizes**, such as used heap or queue sizes, are charted as the highest value in each time bin.
+- **Units** are the ones the dumps give (`unit=bytes`, `ms`, `percent`...). Hazelcast logs a few sizes as a count or
+  with no unit; they are read as bytes: `map.heapCost`, `map.merkleTreesCost`, `runtime.usedMemory`, `freeMemory`,
+  `totalMemory`, `maxMemory`, `os.freePhysicalMemorySize`, `totalPhysicalMemorySize`, `committedVirtualMemorySize`,
+  `freeSwapSpaceSize` and `totalSwapSpaceSize`. Bytes are shown with 1024-based units (1 GB = 1024 MB).
 - **Unchanged metrics:** a metric that never changed is listed in the *Unchanged* table of its tab instead of drawn
   as a flat line. A data structure or thread whose value never changed is left out of that metric.
 - **Profilers:** the operation and invocation profilers count calls in buckets that double in size (powers of 2 µs).
