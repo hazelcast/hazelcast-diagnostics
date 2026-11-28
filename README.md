@@ -9,6 +9,9 @@ any current browser and can be attached to a ticket or sent by mail.
 
 - Python 3.6 or later, nothing else to install.
 - Diagnostics files, member logs and GC logs, plain or `.gz`, from any number of members and over several days.
+- Logs exported from a log platform as a CSV file (Splunk, Kibana, Grafana, CloudWatch...), newest first or not.
+- Jet jobs from their metrics: executions and restarts, items per second, full input queues, watermark latency.
+- `Partition updates are diverged!` in the member logs: on every time chart, on both Overviews and in the console.
 - Clients' diagnostics and logs, kept apart from the members. Thread dumps and heap dumps, on the same timeline.
 - Charts you can zoom, filter by member and search. Measure mode gives the amount that went through any time span.
 - Light and dark themes. Works on a phone.
@@ -97,6 +100,48 @@ database connection is not a split brain or a closed member connection. OutOfMem
 jumps count from any line, as they are about the whole JVM. Warnings and errors count from any line too: the
 application's ERROR lines are in *Errors and warnings by message* and *Other errors* with Hazelcast's.
 
+### Logs exported as CSV (optional)
+
+Logs often come out of a log platform as one CSV file instead of the log files themselves: Splunk, Kibana or
+OpenSearch Dashboards, Grafana, CloudWatch Logs Insights, Azure Monitor, Datadog. Put the `.csv` file (or `.tsv`,
+`.gz` too) in the folder like any log; a file with another name (`.txt`, `.log`) is read the same way when it starts
+like one: a quoted cell, or a header row that names the time and the line. Such a file has a row per log line, with
+the time the platform has for it, the pod or host it came from, and the line itself, newest first more often than
+not:
+
+```
+"2026-11-24T23:13:06.763+0100","hz-0","2026-11-24 22:13:06,763 [ INFO] [hz.member1.generic-operation.thread-0] [c.h.i.c.ClusterService]: [10.0.0.1]:5701 [dev] [5.5.0] ..."
+"2026-11-24T23:13:06.734+0100","hz-0","]"
+"2026-11-24T23:13:06.734+0100","hz-0","	Member [10.0.0.1]:5701 - 0d2f6a51-7c1e-4b0a-9a37-5d1f6c2e8b40 this"
+"2026-11-24T23:13:06.734+0100","hz-0","Members {size:3, ver:5} ["
+"2026-11-24T23:13:06.734+0100","hz-0","2026-11-24 22:13:06,734 [ INFO] [hz.member1.generic-operation.thread-0] [c.h.i.c.ClusterService]: [10.0.0.1]:5701 [dev] [5.5.0] "
+```
+
+The file is written back as plain logs first, then read like any member or client log:
+
+- **Columns** are found by what is in them, with a header row or without, in any order. The time column holds dates
+  and times: ISO 8601 with or without a zone, `Nov 24, 2026 @ 23:13:06.763`, day or month first, AM / PM, or the epoch
+  in seconds, milliseconds, microseconds or nanoseconds. The line column holds the log lines. The source column holds
+  a few names that each go with one member address: the pod, the host, the file. Other columns are left alone.
+- **Order.** Each source is put back in the order it was logged: as it is when the file is oldest first, from its
+  last row to its first when it is newest first, sorted by time when it is in no order. The lines of one record (a
+  stack trace, a member list) have the same time: they are turned around too when the file has them last line first.
+- **Sources.** Each pod or host in the file becomes a log of its own, named after the file and the source:
+  `export.csv [hz-0]`. All the pods of a cluster can be in one file. A pod that restarted with another address, or an
+  export with no source column, gives one log per member address. A member is still named by its address; its pod
+  or host is next to it in the *Member* list (`10.0.0.1:5701 · hz-0`) and in *Members and files*.
+- **Times** are the lines' own, as in a plain log. The time column is in the time zone of whoever exported the file,
+  and it only puts the rows in order. When the lines have no date of their own, each row is a record at the time of
+  the time column (indented lines, `Caused by:` and the like still go on with the row before); a header that names
+  them brings the level, logger, thread and stack trace columns in. With no level in the line and no level column,
+  every record counts as INFO: warnings and errors are not told apart.
+- A row cut at the end of the file and rows with another number of cells are left out, and counted. The console and
+  the report's *Members and files* say how each export was read: its rows, sources, order and columns.
+
+The best export has the raw line (`_raw`, `message`, `log`), its time and the pod or host. The file is unpacked into
+the system's temporary folder while the report is built, about its own size, and removed after (`TMPDIR`, or `TEMP`
+on Windows, moves it).
+
 ### Clients (optional)
 
 A client writes diagnostics too when they are turned on in its JVM (the same `hazelcast.diagnostics.*` properties),
@@ -140,7 +185,7 @@ A GC log is matched to a member in this order:
 
 1. The member whose diagnostics or member logs are in the same folder.
 2. The member whose host name (and port) is in the GC log's file name, then in its folder names, for example
-   `gc_logs_uklpapscl101a_20261102/gc.log`.
+   `gc_logs_apphost101a_20261102/gc.log`.
 3. The member whose files are in the nearest folder. When several are as near, the one whose lifetime started with
    that JVM, comparing the GC log's wall time minus its uptime.
 4. For a log with the uptime only that none of these matched, the one member whose GC counts match its pauses.
@@ -188,11 +233,35 @@ Each dump is a dotted line on every time chart ("3 thread dumps + 1 heap dump" w
 
 A heap dump shows the objects and classes, the classes by shallow size and by number of instances, the largest
 objects, the Hazelcast classes and the GC roots. A shallow size is an object's own size, estimated from its fields
-(with compressed references when the object ids allow them), not what it keeps alive: for retained sizes, leak
-suspects and the paths to the GC roots, open the dump in Eclipse MAT or VisualVM. Reading a heap dump stops after
-`--heap-seconds` (120 s by default): the tables then cover the part read, and `--heap-seconds 0` keeps its time only.
+(with compressed references when the heap allows them), not what it keeps alive: for retained sizes, leak
+suspects and the paths to the GC roots, open the dump in Eclipse MAT or VisualVM.
 
-Two checks look for what most often fills a member's heap or stops its threads:
+A plain `.hprof` file is read in full, whatever its size, over several processes (a few seconds per GB), and its page
+starts with what an incident needs first:
+
+- **Why it was written.** With `-XX:+HeapDumpOnOutOfMemoryError` the JVM marks the stack of the thread that could not
+  get memory. A dump with that mark was written at an OutOfMemoryError; one without it was taken on request (jmap,
+  jcmd, JMX).
+- **The allocation that failed.** That thread's name and its stack, from the allocation down, with what each frame
+  works on, read from the dump: the array being copied into a larger one, the buffer and how far it was written, the
+  object being serialized with the sizes of its collections.
+- **How full the heap was.** The max heap (the JVM's own value) and how much of it the objects fill. A heap that was
+  not full at an OutOfMemoryError means one large request.
+- **Whether the file is whole.** A dump cut short (a full disk, an interrupted copy) says so, with a map of the
+  addresses that are in the file. Counts of objects are then for that part only; the sizes that the JVM keeps in each
+  collection stay exact.
+- **CP Subsystem objects.** Every registry of semaphores, FencedLocks and CountDownLatches: the objects alive, the names
+  of destroyed ones it keeps, the copies that Raft snapshots hold, and how much of the heap they take. See below.
+- **What the most numerous objects hold.** A class histogram lists `byte[]`, `String` and map nodes first, whoever
+  they belong to. This list follows a sample of the instances of each of the most numerous classes and tells what one
+  holds (its maps, arrays and strings), times its instances.
+- **The threads,** by stack, name and state, as for a thread dump.
+
+A `.gz` dump is read as a stream: it gets the class lists, the OutOfMemoryError stack and the two checks below, not
+the rest (unpack it for those). Each reading stops after `--heap-seconds` (120 s by default) and then covers what it
+read; `--heap-seconds 0` keeps the time of the dump only.
+
+Two more checks look for what most often fills a member's heap or stops its threads:
 
 - **Hazelcast calls never woken:** each thread parked in `AbstractInvocationFuture.get` / `join` / `joinInternal`,
   with the future it waits on. A thread parked on a future that already holds its result was never woken and never
@@ -237,6 +306,48 @@ Clicking a row gives the object addresses and the OQL to continue in Eclipse MAT
 retained sizes and paths to GC roots still need it. Sizes here are shallow. In a client's heap dump the same check
 shows its requests queued to the members.
 
+#### CP Subsystem objects in a heap dump
+
+A CP group keeps its semaphores, FencedLocks and CountDownLatches in a registry: the objects alive, and the name of
+every one that was destroyed, which it never forgets. Raft snapshots hold copies of the whole registry (the group's
+last snapshot, one being written or sent to a follower, one being installed), so the same objects can be in the heap
+several times. The dump's page counts them all:
+
+```
+dumps    : member-1/java_pid4242.hprof, 26-11-2026 16:19:22 (10.0.0.31:5701): heap dump of 224.0 MB, 2,600,255 objects
+           written by the JVM at an OutOfMemoryError: thread hz.node1.partition-operation.thread-3 in
+           ResourceRegistry.writeData, growing a byte[] of 64.0 MB
+           CP objects: 5 semaphore registries (2 in use, 3 copies in Raft snapshots): 120,040 alive or copied,
+           485,000 names of destroyed ones, ~87.5 MB = 52% of the objects in the dump
+```
+
+- The counts are the JVM's own, kept in each collection (`ConcurrentHashMap.baseCount` and its counter cells): they are
+  exact, in a dump cut short too.
+- The sizes are estimates: 24 entries of each registry are followed reference by reference (the map node, the name,
+  the object with its own maps and arrays), and a name that a registry shares with its copy counts once.
+- A quarter of the dump or more held by the registries, or a million destroyed names, is shown in red.
+- Each registry has a bar (alive, destroyed), its role (in use, or a copy in a Raft snapshot), sample names, and its
+  address to open in Eclipse MAT.
+
+### CP objects kept (diagnostics)
+
+When the diagnostics have the CP metrics, the CP Subsystem tab starts with what the CP groups keep:
+`cp.semaphore.summary.live.count` and `cp.semaphore.summary.destroyed.count` (and the same for `lock`,
+`countdownlatch`, `atomiclong`, `atomicref` and `map`).
+
+- A destroyed CP object's name stays in its CP group until the CP Subsystem is reset. An application that creates a
+  semaphore with a new name per task and destroys it makes that list grow without end.
+- Every name, like every object alive, takes heap on each CP member and is written into each Raft snapshot.
+- One chart per kind shows the objects alive, the destroyed names kept, and their total, over time. A table lists
+  them per CP group, with the growth in the time range in view and per hour.
+- 100,000 destroyed names kept is shown in amber and 1,000,000 in red, on the Overview too. The console summary has
+  a line:
+
+```
+cp kept  : 1,166,181 destroyed semaphores still kept by the CP groups (their names, for ever), +361,181 since the
+           first dump, 272,540 alive: they take heap on every CP member and go into every Raft snapshot
+```
+
 ### OutOfMemoryError, failed starts and CP Subsystem resets
 
 Each is a vertical line on every time chart of both sources, labelled, in its own colour, and a row of *What happened*
@@ -268,6 +379,63 @@ the reset itself and never lists `ResetCPMemberOp`. A count already there at a m
 these diagnostics: listed, not drawn. Both CP Subsystem tabs list every reset, with when it happened, how it is known,
 the master, the members and the seed.
 
+### Partition updates are diverged (member logs)
+
+A member logs `Partition updates are diverged!` when the master sends it a partition table in which a partition has the
+same version as in the member's own table, but other replicas:
+
+```
+WARNING: [10.0.0.4]:5701 [dev] [5.7.0] Partition updates are diverged! Local: Partition {ID: 0, Version: 52} [
+	0:[10.0.0.1]:5701 - 0f0e0d0c-0b0a-4908-8706-050403020100
+	2:[10.0.0.4]:5701 - 1f1e1d1c-1b1a-4918-9716-151413121110
+], Received: Partition {ID: 0, Version: 52} [
+	0:[10.0.0.4]:5701 - 1f1e1d1c-1b1a-4918-9716-151413121110
+]
+java.lang.IllegalStateException: Partition updates are diverged! ...
+	at com.hazelcast.internal.partition.impl.InternalPartitionServiceImpl.updatePartitionsAndFinalizeMigrations(...)
+```
+
+The member applies the partitions before that one, drops the rest of the update (and the migrations it completes), and
+keeps a partition table that no longer follows the master's. It can then send calls to members that no longer own the
+partitions, or that left. The line comes back each time the master sends its table (every 15 s by default), until the
+member applies one whole; a restart of the member gives it the master's table.
+
+Each line, or an exception that has it as its message or cause, is read for its partition, its version and the replicas
+on both sides. A member's lines less than 5 minutes apart make one episode, and each episode is:
+
+- on every time chart of both sources, a violet line where it starts (*diverged*) and a band until its last line;
+- a row of *What happened* on the Overview, and a tile on both Overviews (*Partition updates are diverged*);
+- a row of the card *Partition updates are diverged* on the member logs Overview: member, from, to, lines, partitions
+  and the last line (*partition 0, version 52 · local: owner 10.0.0.1:5701, replica 2 10.0.0.4:5701 · received: owner
+  10.0.0.4:5701*); click it for its lines;
+- a kind of notable lines and of migration lines, and an `ALERT` line in the console summary.
+
+On the Migrations tab, `Error while executing replication operations` (the destination of a migration could not apply
+its data) counts as a failed migration.
+
+### Jet jobs (diagnostics)
+
+The Jet engine writes metrics for each job (`module=jet`, with `job`, `exec`, `vertex`, `proc` and `ordinal` tags): one
+series per job, execution, vertex, processor and edge, often thousands. They are put together per job and vertex on the
+**Jet jobs** tab, and not charted one by one:
+
+- **When each job ran**: a bar per execution, from its first metrics to its last. A new execution id for the same job is
+  a restart (a member left or joined, a failure, a resume); restarts are also rows of *What happened*.
+- **Items per second**: what each vertex received (a source: emitted), its processors and the members selected added up.
+- **Input queue fill**: per processor `queuesSize` / `queuesCapacity`, the fullest one. A vertex whose input queues stay
+  full is slower than what feeds it (the bottleneck), and holds back everything upstream.
+- **Watermark latency** (`lastForwardedWmLatency`): how far behind the clock the job's event time is.
+- **Bytes received from other members** (`distributedBytesIn`), **state snapshot size** (`snapshotBytes`), **async
+  operations in flight** (`numInFlightOps`), **late events dropped** (`lateEventsDropped`), when the jobs have them.
+
+With no job picked, each chart has a line per job; pick a job in the *Job* list at the top for a line per vertex. The
+*Jobs* table lists every job: executions and restarts, status (*ended* when its metrics stop before the members'),
+members, items read by its sources and written by its sinks, the fullest input queue and the highest watermark latency
+with their vertex, bytes from other members. Click a job for its vertices. Jobs without a name (SQL queries) are named by
+their id and their first source. The lines are kept for the `--top` busiest jobs (40 by default); every job is in the
+table. The engine's own metrics (`jobs.submitted`, `iterationCount` per cooperative thread, which should grow by 250 or
+more a second...) are below the jobs.
+
 ### Outbound write queues (diagnostics)
 
 What a member has not written to a connection yet waits in that connection's outbound queue. The metrics give it per
@@ -289,14 +457,15 @@ OutOfMemoryError.
 
 | Option | |
 |---|---|
-| `input_dir` | Folder with the diagnostics files, member and client logs, GC logs, thread and heap dumps (searched recursively, `.gz` too) |
+| `input_dir` | Folder with the diagnostics files, member and client logs (also exported as CSV), GC logs, thread and heap dumps (searched recursively, `.gz` too) |
 | `output_dir` | Where `report.html` goes (default `./hz-diag-report`) |
 | `-m`, `--member HOST[:PORT]` | Only these members (repeatable). A client by its name (`hz.client_1`), or `client` for every client. A folder name works for files without an address |
 | `--from TIME`, `--to TIME` | Only data in this window, in the time shown in the logs: `27-10-2026 15:00`, `2026-10-27 15:00:00`, `15:00` (the first day), or a date |
 | `--points max\|N` | `max` (default) keeps every metric and profiler dump. `N` merges them into about N points across the time range, for a smaller file |
-| `--top N` | Per metric, chart data for the N most active maps, threads, pipelines, AtomicLongs... (default 40). The others still count in the totals |
+| `--top N` | Per metric, chart data for the N most active maps, threads, pipelines, AtomicLongs... (default 40); lines per vertex for the N busiest Jet jobs. The others still count in the totals |
 | `--budget N` | At most about N values for the per-item lines. Past that they get coarser and the rest keeps its resolution (default 8,000,000; 0 means no limit) |
-| `--heap-seconds N` | At most N seconds reading each heap dump for its class histogram and large values (default 120), and as long again for the extra passes that read the names of the connections, clients and requests and what waiting threads wait for. Past that, the tables cover what was read. `0` keeps only the time it was taken |
+| `--heap-seconds N` | At most N seconds for each way a heap dump is read (default 120): all of it by address, over worker processes (a plain `.hprof`); then in file order for its large values; and as long again for the extra passes that read the names of the connections, clients and requests and what waiting threads wait for. Past that, each covers what it read. `0` keeps only the time the dump was taken |
+| `--heap-jobs N` | Worker processes that read a heap dump (default: one per CPU, 8 at most; `1` for none) |
 | `--open` | Open the report in a browser when it's done |
 | `-q`, `--quiet` | Don't print progress |
 
@@ -317,22 +486,23 @@ and so on), **Find**, the time range and the theme.
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | Members and restarts, membership changes, slow executions, slow operations, stuck threads, saturated executors, outbound write queues, OutOfMemoryError and NativeOutOfMemoryError, members that failed to start, CP Subsystem resets, longest GC pause, heap use, late heartbeats, thread and heap dumps (Hazelcast calls never woken, large values), and what happened when |
+| **Overview** | Members and restarts, membership changes, slow executions, slow operations, stuck threads, saturated executors, outbound write queues, OutOfMemoryError and NativeOutOfMemoryError, diverged partition updates, members that failed to start, CP Subsystem resets, Jet jobs and their restarts, destroyed CP objects kept, longest GC pause, heap use, late heartbeats, thread and heap dumps (written at an OutOfMemoryError, CP objects, Hazelcast calls never woken, large values), and what happened when |
 | **Latency** | From the operation and invocation profilers: calls per latency group, average and max latency, when each operation was slow, and a table per operation and member. You set the latency groups and the slow threshold, from 1 ms to over 8 s |
 | **Slow operations** | What the slow operation detector reported: each slow invocation once, as a bar from its start to its end, with its stack trace and details. Invocations still running are marked |
 | **Invocations** | From the invocation sampler: how many invocations each member was waiting on at each sample, by operation, and how many of them for longer than the slow threshold; every invocation listed as slow, once, with its data structure, partition, target and how long it stayed pending, and which ones went past their call timeout; the partitions with the most (and their partition thread on the target). Only when the sampler is on |
 | **Operations** | Operation, response and executor queues, pending invocations, and executors whose pool was full while tasks waited (saturated) |
 | **Threads** | Stuck IO and operation threads: idle while work waited in their queue, at two dumps in a row or more. Per-thread metrics too |
-| **Dumps** | The thread dumps and heap dumps found: when each was taken and whose it is. For a thread dump, the threads with the same stack, contended locks, deadlocks, thread names, CPU and the whole dump; for a heap dump, the Hazelcast calls never woken, the large values and outbound queues, the classes by shallow size and by instances, the largest objects, the Hazelcast classes and the GC roots. Find searches their text and class names. Only when there are dumps |
+| **Dumps** | The thread dumps and heap dumps found: when each was taken and whose it is. For a thread dump, the threads with the same stack, contended locks, deadlocks, thread names, CPU and the whole dump; for a heap dump, whether it was written at an OutOfMemoryError and the failing thread's stack with what it worked on, how full the heap was and whether the file is whole, the CP Subsystem's registries, what the most numerous objects hold, its threads by stack, the Hazelcast calls never woken, the large values and outbound queues, the classes by shallow size and by instances, the largest objects, the Hazelcast classes and the GC roots. Find searches their text, stacks and class names. Only when there are dumps |
 | **Network** | The outbound write queue of each connection: the bytes waiting to be written to it over time, and every connection that had 1 MB or more waiting, linked to the heap dump that holds the same queue; bytes in and out, connections and connection pipelines |
 | **Transfer** | How much each member received from and sent to each peer (other members, client hosts, WAN targets), from the per-connection counters |
 | **WAN** | WAN replication per publisher: outbound queues, events published, acknowledgements, failures, sync and consistency checks, WAN bytes and WAN operations |
 | **Data structures** | Maps, multimaps, replicated maps, caches, queues, topics, ringbuffers, executors, PN counters... one kind and one metric at a time, with a table of every structure and every metric of the one you click |
+| **Jet jobs** | Every Jet job: when each execution ran (restarts), items per second, input queue fill (the bottleneck vertex), watermark latency, bytes between members, state snapshots, per job or per vertex of the job picked; the jobs and their vertices with totals and peaks; the engine's own metrics. Only when the diagnostics have Jet metrics |
 | **MapStore** | How long each map's MapStore and MapLoader methods took (load, loadAll, loadAllKeys, store, storeAll, delete, deleteAll): calls per latency group, average and max latency and when calls were slow, per map and method, plus the totals since each member started with each method's calls by duration. Queue, ringbuffer and JCache stores appear too when the diagnostics have them. Only when the store latency plugin is on |
 | **System** | Heap, GC time from the metrics, CPU, load, threads, file descriptors, memory |
 | **GC** | From the GC logs: every pause as a dot (young and mixed; remark, cleanup and others; caused by a humongous allocation), full GCs and evacuation failures, GCs caused by humongous allocations over time, humongous regions, heap after GC, time in pauses, the longest pauses and the GC log files |
 | **Cluster** | Cluster size as each member saw it, member list changes and every event |
-| **CP Subsystem** | The CP Subsystem resets; Raft groups (term, commits, log, snapshots, leader elections), CP members, CP objects (AtomicLong, AtomicReference, FencedLock, semaphore, CountDownLatch, CPMap, sessions) and CP operations. One CP group can be picked |
+| **CP Subsystem** | The CP Subsystem resets; what the CP groups keep (objects alive, names of destroyed ones, their total over time, per kind and group); Raft groups (term, commits, log, snapshots, leader elections), CP members, CP objects (AtomicLong, AtomicReference, FencedLock, semaphore, CountDownLatch, CPMap, sessions) and CP operations. One CP group can be picked |
 | **Configuration** | From the BuildInfo, SystemProperties and ConfigProperties sections: Hazelcast and Java versions, OS, heap and GC per member, and every Hazelcast property, system property and JVM argument side by side, with what differs between the members and what changed at a restart |
 | **Other** | Every metric that fits none of the other tabs |
 
@@ -342,10 +512,10 @@ When member logs (or client logs) are found, a *Source* switch adds these tabs:
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | Warnings and errors over time; every one of them grouped by message (*Errors and warnings by message*, which the *Errors* and *Warnings* tiles open): the lines of one level and logger whose text is the same but for its numbers, ids and addresses are one kind, with its count per member, first and last time, its exception (linked to the Exceptions tab) and some of its lines as they are; and the lines that matter: OutOfMemoryError, NativeOutOfMemoryError, failed starts (`Node creation failed`), CP Subsystem resets, partitions lost (`partitionId=N is completely lost!`), WAN replication problems (event queue full and events dropped, failures, warnings and errors of the WAN classes), thread starvation and clock leaps, clock jumps, suspected members, split-brain protection failures, slow and delayed operations, closed connections, lifecycle and membership, then the other errors and warnings. Lost partitions and WAN problems are also on the diagnostics Overview, and WAN problems on the WAN tab |
+| **Overview** | Warnings and errors over time; every one of them grouped by message (*Errors and warnings by message*, which the *Errors* and *Warnings* tiles open): the lines of one level and logger whose text is the same but for its numbers, ids and addresses are one kind, with its count per member, first and last time, its exception (linked to the Exceptions tab) and some of its lines as they are; and the lines that matter: OutOfMemoryError, `Partition updates are diverged!` (with a card of its episodes), NativeOutOfMemoryError, failed starts (`Node creation failed`), CP Subsystem resets, partitions lost (`partitionId=N is completely lost!`), WAN replication problems (event queue full and events dropped, failures, warnings and errors of the WAN classes), thread starvation and clock leaps, clock jumps, suspected members, split-brain protection failures, slow and delayed operations, closed connections, lifecycle and membership, then the other errors and warnings. Lost partitions and WAN problems are also on the diagnostics Overview, and WAN problems on the WAN tab |
 | **Health monitor** | The HealthMonitor lines, charted |
 | **Exceptions** | Every exception, grouped by class and root cause, over time, with the stack trace of the first one; OutOfMemoryError and NativeOutOfMemoryError first, every one of them listed |
-| **Migrations** | What the master logged about migrations: each migration plan (`Repartitioning cluster data`), its progress (`Remaining migration tasks`) and how it ended (completed, or failed or aborted and planned again), how long it took; lost partitions, failed migrations and promotions, and partition table changes |
+| **Migrations** | What the master logged about migrations: each migration plan (`Repartitioning cluster data`), its progress (`Remaining migration tasks`) and how it ended (completed, or failed or aborted and planned again), how long it took; lost partitions, diverged partition updates, failed migrations (also replications that failed on the destination) and promotions, and partition table changes |
 | **CP Subsystem** | CP groups, Raft roles and terms, elections, sessions, persistence and resets, from the log lines |
 
 ## How the numbers are read
@@ -370,8 +540,11 @@ When member logs (or client logs) are found, a *Source* switch adds these tabs:
 - **Times** are the members' server time when every member logs in the same time zone, and UTC when they don't.
   With member logs or GC logs alone, times are shown as printed.
 - **Heap dumps:** the sizes are shallow sizes, estimated from each class's fields the way heap analysers do (a
-  12-byte header and 4-byte references with compressed oops, else 16 and 8, rounded up to 8 bytes). Retained sizes,
-  what an object keeps alive, need a heap analyser such as Eclipse MAT.
+  12-byte header and 4-byte references with compressed references, 8-byte references without, rounded up to 8
+  bytes). Retained sizes, what an object keeps alive, need a heap analyser such as Eclipse MAT. What a registry or
+  the instances of a class *hold* is an estimate from a sample, not a retained size.
+- **CP objects kept:** `cp.<kind>.summary.live.count` and `destroyed.count` are sizes, charted as counts (per CP group
+  the highest across members, the groups added up), not as a rate.
 - **Resolution:** with `--points max`, every dump is in the report. When there are more points than pixels,
   neighbouring points are merged for drawing, and zooming in shows them all.
 
@@ -380,9 +553,13 @@ The *How this works* section at the bottom of every report has the details.
 ## Tips
 
 - **Large captures:** use `--points` and `--budget` for a smaller report.
-- **Big heap dumps** are read as a stream, in little memory, at about 10 s per GB (a 600 MB dump of 15 million
-  objects takes about 6 s, plain or `.gz`). Past `--heap-seconds` (120 s), the tables cover the part read; 0 keeps only the
-  time they were taken.
+- **Big heap dumps:** a plain `.hprof` is read in full over one process per CPU (8 at most), in little memory: about
+  7 s per GB on one CPU, so a 25 GB dump takes about half a minute on 8. The second reading, for the large values
+  and the Hazelcast waits, goes in file order at about 10 s per GB and stops after `--heap-seconds` (120 s); raise it
+  for a big dump when those two matter. A `.gz` dump only gets that second reading: unpack it first.
+- **A dump taken with ZGC or Shenandoah** is not written in address order: its objects cannot be looked up one by
+  one, so thread names, the failing thread's objects and the CP registries take a full reading each and may be
+  missing on a big dump (the report says so).
 - **Thread dumps with no date** (from tools that print none): put the date and time in the file name,
   `threads-20261112-152146.txt`, so they land on the timeline.
 - **More items:** raise `--top` to keep chart lines for more maps, threads or AtomicLongs.
