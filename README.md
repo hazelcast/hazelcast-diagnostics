@@ -244,22 +244,55 @@ starts with what an incident needs first:
   jcmd, JMX).
 - **The allocation that failed.** That thread's name and its stack, from the allocation down, with what each frame
   works on, read from the dump: the array being copied into a larger one, the buffer and how far it was written, the
-  object being serialized with the sizes of its collections.
+  object being serialized with the sizes of its collections. Each object says which frames the JVM lists it under
+  (its "Java frame" GC roots), so you can check where it was found. The dump does not record the size asked for: when a
+  buffer was being grown, the page works it out from the growth rule of the method that grows it
+  (`ByteArrayObjectDataOutput` and `ByteArrayOutputStream` double, `ArrayList` grows by half) and says it is an
+  estimate.
+- **The query it was answering.** When a frame works on a `QueryOperation`: the map, the predicate (as SQL would put
+  it), the iteration type, the projection and aggregator, the partitions, and from its result the rows, whether a result
+  size limit was set (`hazelcast.query.result.size.limit`) and about how many bytes the rows take serialized.
 - **How full the heap was.** The max heap (the JVM's own value) and how much of it the objects fill. A heap that was
   not full at an OutOfMemoryError means one large request.
 - **Whether the file is whole.** A dump cut short (a full disk, an interrupted copy) says so, with a map of the
   addresses that are in the file. Counts of objects are then for that part only; the sizes that the JVM keeps in each
   collection stay exact.
+- **SQL cursors left open.** A client that runs a query gets the first page of its rows; the member keeps the query
+  open until the client has fetched every row or closes it, with up to 4,096 rows buffered and the query's light job
+  waiting while the buffer is full. A client that neither reads its results to the end nor closes them piles cursors
+  up until it disconnects, and the heap grows with them. The page lists the open cursors by statement (its SQL text,
+  else its columns) and by client (UUID, name, type and version, address, when its cursors were opened), with the rows
+  they hold and their memory: estimated from a sample of rows, exact with `--heap-exact`. A hundred open cursors or a
+  tenth of the dump is red on the Overview, in *What happened* and on the Dumps tab. The fix is in the client: close
+  the results it does not read to the end (Java: try-with-resources on `SqlResult`; Python:
+  `with client.sql.execute(...).result() as result:` or `result.close()`).
 - **CP Subsystem objects.** Every registry of semaphores, FencedLocks and CountDownLatches: the objects alive, the names
   of destroyed ones it keeps, the copies that Raft snapshots hold, and how much of the heap they take. See below.
 - **What the most numerous objects hold.** A class histogram lists `byte[]`, `String` and map nodes first, whoever
   they belong to. This list follows a sample of the instances of each of the most numerous classes and tells what one
-  holds (its maps, arrays and strings), times its instances.
+  holds (its maps, arrays and strings), times its instances. These are estimates, marked as such with a 95% range: the
+  instances are counted exactly, but only 24 to 48 of each class are followed, picked at random from all over the dump
+  (each standing for the instances of its part of the dump). A class where a few instances hold far more than the rest
+  gets a wide range. No kind of object counts for more than the dump holds of it, but rows overlap (a value inside a
+  row counts for both), so they do not add up to the dump. For exact figures, add `--heap-exact` (below).
 - **The threads,** by stack, name and state, as for a thread dump.
 
 A `.gz` dump is read as a stream: it gets the class lists, the OutOfMemoryError stack and the two checks below, not
 the rest (unpack it for those). Each reading stops after `--heap-seconds` (120 s by default) and then covers what it
 read; `--heap-seconds 0` keeps the time of the dump only.
+
+**Exact figures: `--heap-exact`.** Instead of estimating what the most numerous classes hold, it works out exactly what
+all the instances of each keep alive: every object the GC roots reach only through them, so that it would be freed if
+they were all gone. That is their retained size, as Eclipse MAT has it for a set of objects (Histogram, Calculate
+Precise Retained Size). It goes over every reference in the dump, so it costs a few more readings of the whole file and
+about 2 bytes of memory per object (1.2 GB for 600 million objects). As a guide, a 1.9 GB dump with 30 million objects
+took 50 s on 2 processes; the time grows with the number of objects and shrinks with `--heap-jobs`. It stops after
+`--heap-exact-minutes` (60 by default) and keeps the estimate then. The card also says how much of the dump is garbage
+(objects nothing reachable points to). When clients keep SQL cursors open, it also measures what each cursor keeps
+alive: its result buffer and the light job that waits for the client (each object counts for one cursor, or for none
+when something else holds it too). Retained sizes differ from the estimate where instances share what they hold:
+two maps over the same values each keep only themselves alive. It needs a plain `.hprof` written in address order (not
+ZGC or Shenandoah) and read whole (raise `--heap-seconds` if the first reading is cut).
 
 Two more checks look for what most often fills a member's heap or stops its threads:
 
@@ -466,6 +499,8 @@ OutOfMemoryError.
 | `--budget N` | At most about N values for the per-item lines. Past that they get coarser and the rest keeps its resolution (default 8,000,000; 0 means no limit) |
 | `--heap-seconds N` | At most N seconds for each way a heap dump is read (default 120): all of it by address, over worker processes (a plain `.hprof`); then in file order for its large values; and as long again for the extra passes that read the names of the connections, clients and requests and what waiting threads wait for. Past that, each covers what it read. `0` keeps only the time the dump was taken |
 | `--heap-jobs N` | Worker processes that read a heap dump (default: one per CPU, 8 at most; `1` for none) |
+| `--heap-exact` | Work out exactly what the instances of the most numerous classes keep alive (their retained size), and what each SQL cursor left open keeps alive (its result and its light job), over the whole object graph, instead of estimating them from a sample: a few more readings of the dump and about 2 bytes of memory per object (4 with SQL cursors) |
+| `--heap-exact-minutes N` | At most N minutes per dump for `--heap-exact` (default 60); past it, the estimate |
 | `--open` | Open the report in a browser when it's done |
 | `-q`, `--quiet` | Don't print progress |
 

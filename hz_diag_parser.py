@@ -132,12 +132,20 @@ Heap dumps read in full: a plain .hprof file is read whole, by address, over wor
 GB), whatever its size: the max heap and how full it was, whether the file is whole or cut short (and which addresses
 are in it), and whether the JVM wrote it at an OutOfMemoryError (HotSpot marks the failing thread's stack). Then the
 thread that failed: its name, its stack from the allocation that failed down, and what each frame works on (the buffer
-being grown and its size, the registry being serialized with its counts). Every thread's stack, name and state, grouped
-like a thread dump's. The CP Subsystem's registries (semaphores, FencedLocks, CountDownLatches): the objects alive and
+being grown and its size, the registry being serialized with its counts, each object with the frames the JVM lists it
+under); the size asked for, worked out from the growth rule of the method that grows the buffer (an estimate: the dump
+does not record it); and the query it was answering, when it was (map, predicate, iteration type, projection, rows,
+result size limit). Every thread's stack, name and state, grouped
+like a thread dump's. The SQL cursors that clients keep open on the member (QueryClientStateRegistry): by statement
+(its SQL text, columns) and by client (UUID, name, type, address), with the rows they buffer and what that takes. The
+CP Subsystem's registries (semaphores, FencedLocks, CountDownLatches): the objects alive and
 the names of destroyed ones each keeps (the JVM's own counts, true in a cut file too), the copies that Raft snapshots
 hold, and what they take of the heap, estimated from a sample of their entries. And what the instances of the most
-numerous classes hold on their own (a sample of each, followed reference by reference): the owner of the byte[],
-String and map nodes that a class histogram lists first. After hprof_oome_check.py and hprof_heap_check.py.
+numerous classes hold on their own (estimated from a stratified random sample of each, followed reference by reference,
+with a 95% range and held to what the dump holds of each kind of object): the owner of the byte[], String and map nodes
+that a class histogram lists first; with --heap-exact, what they keep alive instead (their retained size, exact, over
+the whole object graph: a few more readings of the dump, 2 bytes of memory per object). After hprof_oome_check.py and
+hprof_heap_check.py.
 
 CP objects kept: cp.<kind>.summary.live.count and .destroyed.count (semaphore, lock, countdownlatch, atomiclong,
 atomicref, map) are how many objects each CP group has and how many names of destroyed ones it keeps, for ever (a
@@ -212,7 +220,7 @@ import tempfile
 import time
 import zlib
 
-__version__ = "2.22.0"
+__version__ = "2.25.0"
 
 # --------------------------------------------------------------------------- line formats
 # "27-10-2026 15:21:16 1793114476412 Name[..."   (the epoch millis are optional)
@@ -8640,7 +8648,7 @@ HZ_DATA_TYPES = {0: "null", -1: "Portable", -2: "DataSerializable", -3: "Byte", 
                  -100: "Java Serializable", -101: "Java Externalizable", -110: ".NET serialized", -120: "Python pickle",
                  -130: "JSON (HazelcastJsonValue)", -140: "Go gob"}
 # the connection types of a member's connections (TcpServerConnection.connectionType)
-LV_CONN_TYPES = {"MEMBER": "member", "JVM": "Java client", "CSP": ".NET client", "CPP": "C++ client", "PHY": "Python client",
+LV_CONN_TYPES = {"MEMBER": "member", "JVM": "Java client", "CSP": ".NET client", "CPP": "C++ client", "PHY": "Python client", "PYH": "Python client",
                  "NJS": "Node.js client", "GOO": "Go client", "RBY": "Ruby client", "MCJVM": "Management Center", "REST": "REST",
                  "MEMCACHED": "Memcache", "NONE": "not identified yet"}
 LV_CLASS_RE = re.compile(r"(?<![\w$.])(?:[a-z][a-z0-9_]*\.){2,}[A-Z][A-Za-z0-9_$]*")
@@ -9470,6 +9478,7 @@ HS_HEAD = 4096                  # elements (or bytes) kept of an array read by i
 HS_ROUNDS = 40                  # rounds of lookups per question at most
 HS_JOBS = 8                     # worker processes at most
 HS_SAMPLES = 24                 # instances of a class (or entries of a registry) followed to see what one holds
+HS_ALL = 100000                 # a quota this high: every instance of the class, up to it (threads, the CP Subsystem's objects)
 HS_DEEP_CAP = 400               # objects followed from one of them at most
 HS_OWNERS = 14                  # classes whose instances are followed
 HS_LOOKUP_SECONDS = 60          # at most this long reading objects by their id, per dump
@@ -9489,6 +9498,14 @@ HS_CP_REG = "com.hazelcast.cp.internal.datastructures.spi.blocking.ResourceRegis
 HS_CP_SVC = "com.hazelcast.cp.internal.datastructures.spi.blocking.AbstractBlockingService"
 HS_CP_ATOMIC = "com.hazelcast.cp.internal.datastructures.spi.atomic.RaftAtomicValueService"
 HS_CP_SNAP = "com.hazelcast.cp.internal.raftop.snapshot.RestoreSnapshotOp"
+# SQL cursors that clients keep open on this member: the registry of the client cursors, the registry of the results the
+# light jobs write into, the light jobs (their SQL text), the client endpoints (who the client is)
+HS_SQL_REG = "com.hazelcast.sql.impl.state.QueryClientStateRegistry"
+HS_SQL_FOCUS = frozenset((HS_SQL_REG, "com.hazelcast.jet.sql.impl.processors.RootResultConsumerSink", "com.hazelcast.jet.impl.execution.ProcessorTasklet",
+                          "com.hazelcast.jet.impl.execution.ExecutionContext", "com.hazelcast.jet.impl.LightMasterContext",
+                          "com.hazelcast.client.impl.ClientEndpointImpl", "com.hazelcast.jet.sql.impl.SqlPlanImpl$SelectPlan"))
+HS_SQL_ROW = "com.hazelcast.sql.impl.row.JetSqlRow"
+HS_SQL_ROWS = 2                 # rows sampled per cursor for the size of a row (HS_SAMPLES cursors at most)
 HS_CP_WORDS = {"semaphore": "semaphore", "lock": "FencedLock", "countdownlatch": "CountDownLatch", "atomiclong": "AtomicLong",
                "atomicref": "AtomicReference"}
 HS = {}                         # per process: what a walk needs (set in the parent and, by the pool's initializer, in the workers)
@@ -9556,10 +9573,10 @@ def hs_top(path):
             "traces": traces, "segs": segs, "counts": counts, "problem": problem, "complete": complete}
 
 
-def hs_setup(path, ids, est, focus, ref, ahdr, keep_classes, block):
+def hs_setup(path, ids, est, focus, ref, ahdr, keep_classes, block, seeds=False):
     idc = "Q" if ids == 8 else "I"
     HS.clear()
-    HS.update(path=path, ids=ids, est=est, focus=focus, ref=ref, ahdr=ahdr, keep_classes=keep_classes, block=block, idc=idc,
+    HS.update(path=path, ids=ids, est=est, focus=focus, ref=ref, ahdr=ahdr, keep_classes=keep_classes, block=block, idc=idc, seeds=seeds,
               u_id=struct.Struct(">" + idc).unpack_from, u_inst=struct.Struct(">%sI%sI" % (idc, idc)).unpack_from,
               u_oarr=struct.Struct(">%sII%s" % (idc, idc)).unpack_from, u_parr=struct.Struct(">%sIIB" % idc).unpack_from,
               u_root=struct.Struct(">%sII" % idc).unpack_from, u2=struct.Struct(">H").unpack_from,
@@ -9569,17 +9586,17 @@ def hs_setup(path, ids, est, focus, ref, ahdr, keep_classes, block):
 class HsAcc(object):
     """What one walk over some heap data collects."""
     __slots__ = ("inst", "oarr", "parr", "roots", "troots", "jframes", "cap", "quota", "classes", "blocks", "big", "errors",
-                 "cut", "nclass", "stop")
+                 "cut", "nclass", "stop", "rnd", "seeds")
 
     def __init__(self, quota):
-        self.inst = {}                      # class id -> [instances, ...] (hs_walk), instances once merged
+        self.inst = {}                      # class id -> [instances, ...] (hs_walk, hs_keep), instances once merged
         self.oarr = {}                      # array class id -> [arrays, elements, bytes]
         self.parr = {}                      # element type -> [arrays, elements, bytes]
         self.roots = {}                     # root tag -> records
         self.troots = []                    # (thread object id, thread serial, stack trace serial)
         self.jframes = []                   # (object id, thread serial, frame number): what the frames refer to
         self.cap = []                       # (object id, class id, instance data) of the classes looked at
-        self.quota = quota                  # class id -> how many more of its instances to keep
+        self.quota = quota                  # class id -> how many of its instances to keep (a uniform sample of them)
         self.classes = []                   # (class id, super id, statics, fields) when class definitions are kept
         self.blocks = array.array("Q")      # per stretch: file position, bytes, lowest id, highest id, objects, bytes of heap
         self.big = []                       # (bytes, array class id or -type, elements, object id) of the large arrays
@@ -9587,21 +9604,24 @@ class HsAcc(object):
         self.cut = 0                        # objects that the end of the file cuts off
         self.nclass = 0
         self.stop = False
+        self.rnd = None                     # the walk's random numbers (which instances to keep): the same each run
+        self.seeds = None                   # for --heap-exact: every GC root's object, what every class holds (array of ids)
 
     def export(self):
         return (dict((k, v[0]) for k, v in self.inst.items()), self.oarr, self.parr, self.roots, self.troots, self.jframes, self.cap,
-                self.blocks.tobytes(), self.big, self.errors, self.cut, self.nclass)
+                self.blocks.tobytes(), self.big, self.errors, self.cut, self.nclass, self.seeds.tobytes() if self.seeds is not None else b"")
 
 
 def hs_class_dump(buf, q):
     """A class definition at buf[q]: (the offset past it, (class id, super id, statics [(name id, type, bytes)],
-    instance fields [(name id, type)]))."""
+    instance fields [(name id, type)], (class loader, signers, protection domain)))."""
     ids, u_id, u2 = HS["ids"], HS["u_id"], HS["u2"]
     tsize = HPROF_TYPES
     p = q + 1
     cid = u_id(buf, p)[0]
     p += ids + 4
     sup = u_id(buf, p)[0]
+    held = (u_id(buf, p + ids)[0], u_id(buf, p + 2 * ids)[0], u_id(buf, p + 3 * ids)[0])
     p += 6 * ids + 4                        # super, loader, signers, domain, 2 reserved, instance size
     n = u2(buf, p)[0]
     p += 2
@@ -9623,7 +9643,7 @@ def hs_class_dump(buf, q):
         p += ids + 1
     if p > len(buf):
         raise IndexError
-    return p, (cid, sup, statics, fields)
+    return p, (cid, sup, statics, fields, held)
 
 
 def hs_walk(buf, limit, base, A):
@@ -9653,13 +9673,13 @@ def hs_walk(buf, limit, base, A):
                 if nq > end:                        # cut by the end of the buffer (read on from here) or of the file
                     break
                 c = inst_get(cid)
-                if c is None:                       # [instances, the size of one, how many more to keep]
-                    c = inst[cid] = [0, est_get(cid, 0), quota_get(cid, 0)]
+                if c is None:                       # [instances, the size of one, the next one to keep, ...]: see hs_keep
+                    k = quota_get(cid, 0)
+                    c = inst[cid] = [0, est_get(cid, 0), 1 if k else 0, k, [], 0.0]
                 c[0] += 1
                 sz = c[1]
-                if c[2]:
-                    c[2] -= 1
-                    cap.append((oid, cid, bytes(buf[nq - n:nq])))
+                if c[0] == c[2]:
+                    hs_keep(c, (oid, cid, bytes(buf[nq - n:nq])), cap, A.rnd)
             elif t == 0x23:                         # a primitive array: id, stack serial, elements, type, values
                 oid, _s, n, et = u_parr(buf, q + 1)
                 nb = n * psize[et]
@@ -9696,6 +9716,11 @@ def hs_walk(buf, limit, base, A):
                 A.nclass += 1
                 if keep_classes:
                     A.classes.append(info)
+                if A.seeds is not None:             # what a class holds: its static fields, its loader, signers, domain
+                    A.seeds.extend(info[4])
+                    for _nm, ty, raw in info[2]:
+                        if ty == 2:
+                            A.seeds.append(g["u_id"](raw)[0])
                 continue
             else:                                   # a GC root
                 n = root_len.get(t)
@@ -9706,6 +9731,8 @@ def hs_walk(buf, limit, base, A):
                 if q + 1 + n > end:
                     break
                 roots[t] = roots.get(t, 0) + 1
+                if A.seeds is not None:
+                    A.seeds.append(g["u_id"](buf, q + 1)[0])
                 if t == 0x08:
                     A.troots.append(u_root(buf, q + 1))
                 elif t == 0x03 and len(A.jframes) < 400000:
@@ -9738,6 +9765,27 @@ def hs_walk(buf, limit, base, A):
     return q
 
 
+def hs_keep(c, item, cap, rnd):
+    """Keep an instance the walk comes by: the first k of a class (c[3]), then each later one with the chance that keeps
+    the k a uniform sample of all those walked over (reservoir sampling, Vitter's Algorithm L: the walk only compares a
+    count, c[2] is the next instance to keep). A quota of HS_ALL keeps all of them, up to that many."""
+    slots, k = c[4], c[3]
+    if len(slots) < k:
+        slots.append(len(cap))
+        cap.append(item)
+        if len(slots) < k:
+            c[2] = c[0] + 1
+            return
+        if k >= HS_ALL:
+            c[2] = 0
+            return
+        c[5] = math.exp(math.log(1.0 - rnd.random()) / k)
+    else:
+        cap[slots[rnd.randrange(k)]] = item
+        c[5] *= math.exp(math.log(1.0 - rnd.random()) / k)
+    c[2] = c[0] + 1 + int(math.log(1.0 - rnd.random()) / math.log1p(-min(max(c[5], 1e-300), 1.0 - 1e-12)))
+
+
 def hs_segment(f, off, present, A):
     """Walk one heap dump record: `present` bytes of it at file position off."""
     pos, seg_end = off, off + present
@@ -9756,6 +9804,9 @@ def hs_segment(f, off, present, A):
 def hs_task(batch):
     """A worker's task: walk these heap dump records [(position, bytes)]. (bytes walked, what was collected)."""
     A = HsAcc(dict(HS["focus"]))
+    A.rnd = random.Random(batch[0][0] if batch else 0)
+    if HS.get("seeds"):
+        A.seeds = array.array("Q")
     with open(HS["path"], "rb", buffering=0) as f:
         for off, present in batch:
             hs_segment(f, off, present, A)
@@ -9794,6 +9845,7 @@ class HsFinder(object):
         self.known = {}                     # id -> ("I", class id, data) | ("P", type, elements, first bytes) |
         self.pending = set()                # ("O", array class id, elements, first ids) | None: not in the file
         self.lookups = 0
+        self.ref = hm.ids                       # the size of a reference in the heap (4 with compressed references)
         self.timed_out = False                  # the time for lookups ran out: what was asked after it counts as not there
         self.short = False                      # a question was still asking after HS_ROUNDS rounds
         ids = hm.ids
@@ -10009,6 +10061,56 @@ class HsFinder(object):
         ok = t is not None and t[0] == "O"
         return {"id": oid, "kind": kind, "size": max(0, size), "lower": lower, "slots": t[2] if ok else None, "table": t[3] if ok else ()}
 
+    def all_ids(self, oid):
+        """Every element of an object array (get() keeps the first HS_HEAD), read again from the file; () when it is not
+        there."""
+        o = self.get(oid)
+        if o is None or o[0] != "O":
+            return ()
+        if o[2] <= len(o[3]):
+            return o[3]
+        ids, idc = self.hm.ids, self.idc
+        h_oarr = 1 + 2 * ids + 8
+        for j in self.blocks_for(oid):
+            pos = self.pos[j]
+            self.f.seek(pos)
+            buf = self.f.read(min(self.len[j], 2 * self.block + 64))
+            q = 0
+            try:
+                while q < len(buf):
+                    t = buf[q]
+                    if t == 0x21:
+                        q += 1 + 2 * ids + 8 + self.S_inst.unpack_from(buf, q + 1)[3]
+                    elif t == 0x23:
+                        _o, _s, n, et = self.S_parr.unpack_from(buf, q + 1)
+                        q += 1 + ids + 9 + n * HPROF_TYPES[et]
+                    elif t == 0x22:
+                        x, _s, n, _a = self.S_oarr.unpack_from(buf, q + 1)
+                        if x == oid:
+                            self.f.seek(pos + q + h_oarr)
+                            raw = self.f.read(n * ids)
+                            k = len(raw) // ids
+                            return struct.unpack(">%d%s" % (k, idc), raw[:k * ids])
+                        q += h_oarr + n * ids
+                    elif t == 0x20:
+                        q = hs_class_dump(buf, q)[0]
+                    else:
+                        n = self.root_len.get(t)
+                        if n is None:
+                            break
+                        q += 1 + n
+            except (struct.error, IndexError, KeyError):
+                pass
+        return o[3]
+
+    def uuid(self, oid):
+        """A java.util.UUID's text, None when not read."""
+        hi, lo = self.val(oid, "mostSigBits"), self.val(oid, "leastSigBits")
+        if hi is None or lo is None:
+            return None
+        h = "%032x" % (((hi & 0xFFFFFFFFFFFFFFFF) << 64) | (lo & 0xFFFFFFFFFFFFFFFF))
+        return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+
     def entries(self, table, limit):
         """The first entries of a map's table: (node id, key id, value id), each bin's chain followed."""
         out = []
@@ -10166,6 +10268,7 @@ def hs_brief(fd, oid, est=None):
         return out
     if o[0] == "O":
         out["t"] = "%s elements" % format(o[2], ",")
+        out["b"] = o[2] * fd.ref
         return out
     cid, data = o[1], o[2]
     cn = out["c"]
@@ -10200,6 +10303,7 @@ def hs_brief(fd, oid, est=None):
         elif x[0] == "O":
             if x[2] >= 1024:
                 notes.append("%s %s of %s elements" % (name, hm.cname(x[1]).rsplit(".", 1)[-1], format(x[2], ",")))
+                best = max(best, x[2] * fd.ref)
         elif hm.cname(x[1]) == "java.lang.String":
             if name in ("name", "serviceName", "objectName", "prefix", "metric"):
                 s = fd.string(v)
@@ -10212,6 +10316,275 @@ def hs_brief(fd, oid, est=None):
     out["t"] = " · ".join(notes[:5])
     if best:
         out["b"] = best
+    return out
+
+
+HS_BOXED = frozenset("java.lang." + n for n in ("Integer", "Long", "Short", "Byte", "Double", "Float", "Boolean", "Character"))
+HS_SOFT_MAX = (1 << 31) - 9     # the longest array the JDK's growth code asks for (Integer.MAX_VALUE - 8)
+# how an array grows when Arrays.copyOf is called from here: (class, or the end of its name; methods; rule; the count of
+# what the array holds; words for a person)
+HS_GROWTH = (
+    ("ByteArrayObjectDataOutput", ("ensureAvailable",), "hz", "pos", "doubles the buffer when a write does not fit (or grows it by the write, when that is more)"),
+    ("java.io.ByteArrayOutputStream", ("grow", "ensureCapacity"), "double", "count", "doubles the buffer when a write does not fit"),
+    ("java.util.Vector", ("grow",), "double", "elementCount", "doubles the array when it is full"),
+    ("java.util.ArrayList", ("grow",), "half", "size", "grows the array by half when it is full"),
+    ("java.util.ArrayDeque", ("grow",), "half", None, "grows the array by half when it is full"),
+    ("java.util.PriorityQueue", ("grow",), "half", "size", "grows the array by half when it is full"),
+    ("java.lang.AbstractStringBuilder", ("ensureCapacityInternal", "newCapacity", "expandCapacity"), "sb", "count", "doubles the array and adds 2 when it is full"),
+)
+
+
+def hs_ask(fd, frames, aoid, owners, ref):
+    """What the Arrays.copyOf on top of the failing stack asked for, worked out from the growth rule of the method that
+    called it (the dump does not record it): {n: elements, b: bytes, lo: only a lower bound, old: the elements of the
+    array being copied, how: the rule in words, at: that method, owner, field, used: what its owner held in the array,
+    left: what was free}, or None when that method's rule is not known. frames: (class, method, ...) from the top; aoid:
+    the array being copied; owners: the objects the top frames refer to (one of them holds the array)."""
+    arr = fd.get(aoid)
+    k = 0
+    while k < len(frames) and frames[k][0] == "java.util.Arrays":
+        k += 1
+    if k == 0 or k >= len(frames) or arr is None or arr[0] not in ("P", "O"):
+        return None
+    cls, meth = frames[k][0], frames[k][1]
+    rule = next((g for g in HS_GROWTH if cls.endswith(g[0]) and meth in g[1]), None)
+    if rule is None:
+        return None
+    hm = fd.hm
+    n, es = arr[2], (HPROF_TYPES.get(arr[1], 1) if arr[0] == "P" else ref)
+    out = {"old": n, "how": rule[4], "at": "%s.%s" % (cls.rsplit(".", 1)[-1], meth), "lo": False}
+    # what its owner (the buffer, the list) held in it: the bytes or elements written so far
+    for oid in owners:
+        o = fd.get(oid)
+        if rule[3] is None or o is None or o[0] != "I" or aoid not in fd.refs(o):
+            continue
+        used = hm.value(o[1], o[2], rule[3])
+        if used is None:
+            continue
+        if rule[2] == "sb" and hm.value(o[1], o[2], "coder"):
+            used <<= 1
+        out["owner"], out["field"], out["used"], out["left"] = hm.cname(o[1]), rule[3], used, max(0, n - used)
+        break
+    if rule[2] == "hz":
+        if 2 * n <= (1 << 31) - 1:
+            new = 2 * n
+        else:                       # n << 1 overflows an int: the buffer grows by the write alone, which needed more than was free
+            new, out["lo"] = n + (out.get("left", 0) + 1), True
+    elif rule[2] == "double":
+        new = min(2 * n, HS_SOFT_MAX)
+    elif rule[2] == "half":
+        new = min(n + (n >> 1), HS_SOFT_MAX)
+    else:
+        new = min(2 * n + 2, HS_SOFT_MAX)
+    out["n"], out["b"] = new, new * es
+    return out
+
+
+def hs_value_text(fd, oid):
+    """A value a predicate compares with, for a person: a text, a number, an enum's name, a date, a UUID."""
+    if not oid:
+        return "null"
+    o = fd.get(oid)
+    if o is None:
+        return "?"
+    hm = fd.hm
+    if o[0] != "I":
+        return "%s of %s elements" % (fd.cls(oid), format(o[2], ","))
+    cid, data = o[1], o[2]
+    cn = hm.cname(cid)
+    v = lambda name: hm.value(cid, data, name)
+    if cn == "java.lang.String":
+        s = fd.string(oid)
+        return "'%s'" % (s[:60] + ("..." if len(s) > 60 else "")) if s is not None else "'?'"
+    if cn in HS_BOXED and v("value") is not None:
+        x = v("value")
+        if cn == "java.lang.Boolean":
+            return "true" if x else "false"
+        if cn == "java.lang.Character":
+            return "'%s'" % chr(x)
+        return ("%.7g" % x) if cn == "java.lang.Float" else repr(x) if cn == "java.lang.Double" else str(x)
+    if hm.is_sub(cid, "java.lang.Enum"):
+        return fd.string(v("name")) or cn.rsplit(".", 1)[-1]
+    if cn == "java.math.BigDecimal" and v("intCompact") is not None and v("intCompact") != -(1 << 63) and v("scale") is not None:
+        ic, sc = v("intCompact"), v("scale")
+        if sc <= 0:
+            return str(ic * 10 ** -sc)
+        digits = str(abs(ic)).rjust(sc + 1, "0")
+        return ("-" if ic < 0 else "") + digits[:-sc] + "." + digits[-sc:]
+    if cn in ("java.util.Date", "java.sql.Date", "java.sql.Timestamp") and v("fastTime") is not None:
+        return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(v("fastTime") / 1000.0))
+    if cn == "java.time.LocalDate" and v("year") is not None:
+        return "%04d-%02d-%02d" % (v("year"), v("month"), v("day"))
+    if cn == "java.util.UUID" and v("mostSigBits") is not None:
+        h = "%032x" % (((v("mostSigBits") & ((1 << 64) - 1)) << 64) | (v("leastSigBits") & ((1 << 64) - 1)))
+        return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+    return "%s @ 0x%x" % (cn.rsplit(".", 1)[-1], oid)
+
+
+def hs_pred_text(fd, oid, depth=0):
+    """A query predicate for a person, as SQL would put it: desk = 'X' AND qty > 10 (Hazelcast's own predicates; the
+    class name for any other)."""
+    if not oid:
+        return "null"
+    o = fd.inst(oid)
+    if o is None:
+        return "?"
+    hm = fd.hm
+    cid, data = o
+    cn = hm.cname(cid)
+    short = cn.rsplit(".", 1)[-1]
+    if depth > 6:
+        return short
+    f = lambda name: hm.value(cid, data, name)
+    sub = lambda name: hs_pred_text(fd, f(name), depth + 1)
+    sql = fd.string(f("sql")) if f("sql") else None
+    if sql is not None:
+        return 'SQL "%s"' % (sql[:300] + ("..." if len(sql) > 300 else ""))
+    if short in ("AndPredicate", "OrPredicate"):
+        arr = fd.get(f("predicates"))
+        if arr is not None and arr[0] == "O":
+            parts = []
+            for e in arr[3][:12]:
+                t = hs_pred_text(fd, e, depth + 1)
+                parts.append("(%s)" % t if " AND " in t or " OR " in t else t)
+            more = arr[2] - len(parts)
+            return (" AND " if short == "AndPredicate" else " OR ").join(parts) + (" ... (%d more)" % more if more > 0 else "")
+    if short == "NotPredicate":
+        return "NOT (%s)" % sub("predicate")
+    if short.startswith("PagingPredicate"):
+        cmp_ = f("comparator")
+        return "%s · paged: page %s, %s entries a page%s" % (sub("predicate") if f("predicate") else "every entry", f("page"), f("pageSize"),
+                                                         ", ordered by " + (fd.cls(cmp_) or "?").rsplit(".", 1)[-1] if cmp_ else "")
+    if short.startswith("PartitionPredicate"):
+        inner = sub("target") if f("target") else sub("predicate")
+        if f("partitionKey"):
+            return "%s · on the partition of key %s" % (inner, hs_value_text(fd, f("partitionKey")))
+        keys = fd.map(f("partitionKeys")) if f("partitionKeys") else None
+        return "%s · on the partitions of %s keys" % (inner, format(keys["size"], ",")) if keys else inner
+    attr = fd.string(f("attributeName")) if f("attributeName") else None
+    if attr is not None:
+        if short in ("EqualPredicate", "NotEqualPredicate"):
+            return "%s %s %s" % (attr, "=" if short == "EqualPredicate" else "!=", hs_value_text(fd, f("value")))
+        if short == "GreaterLessPredicate":
+            return "%s %s%s %s" % (attr, "<" if f("less") else ">", "=" if f("equal") else "", hs_value_text(fd, f("value")))
+        if short == "BetweenPredicate":
+            return "%s BETWEEN %s AND %s" % (attr, hs_value_text(fd, f("from")), hs_value_text(fd, f("to")))
+        if short == "InPredicate":
+            arr = fd.get(f("values"))
+            if arr is not None and arr[0] == "O":
+                vals = [hs_value_text(fd, e) for e in arr[3][:10]]
+                return "%s IN (%s%s)" % (attr, ", ".join(vals), ", ... %d more" % (arr[2] - len(vals)) if arr[2] > len(vals) else "")
+        if short in ("LikePredicate", "ILikePredicate"):
+            return "%s %s %s" % (attr, "ILIKE" if short[0] == "I" else "LIKE", hs_value_text(fd, f("expression")))
+        if short == "RegexPredicate":
+            return "%s REGEX %s" % (attr, hs_value_text(fd, f("regex")))
+        return "%s on %s" % (short, attr)
+    if short == "TruePredicate":
+        return "true (every entry)"
+    if short == "FalsePredicate":
+        return "false (no entry)"
+    if short == "InstanceOfPredicate" and f("klass") in hm.cdump:
+        return "instance of " + hm.cname(f("klass"))
+    return short if cn.startswith("com.hazelcast.") else cn
+
+
+def hs_fn_text(fd, oid):
+    """A projection or an aggregator: its class and the attribute(s) it reads; None for none."""
+    o = fd.inst(oid) if oid else None
+    if o is None:
+        return None if not oid else "?"
+    hm = fd.hm
+    cn = hm.cname(o[0])
+    out = cn.rsplit(".", 1)[-1] if cn.startswith("com.hazelcast.") else cn
+    p = hm.value(o[0], o[1], "attributePath")
+    if p:
+        return "%s of %s" % (out, fd.string(p) or "?")
+    arr = fd.get(hm.value(o[0], o[1], "attributePaths"))
+    if arr is not None and arr[0] == "O":
+        return "%s of %s" % (out, ", ".join(fd.string(e) or "?" for e in arr[3][:8]))
+    return out
+
+
+def hs_parts(fd, oid):
+    """A PartitionIdSet: [partitions in it, partitions in the cluster], or None."""
+    o = fd.inst(oid) if oid else None
+    if o is None:
+        return None
+    hm = fd.hm
+    pc = hm.value(o[0], o[1], "partitionCount")
+    bs = hm.value(o[0], o[1], "bitSet")
+    if pc is None or not bs:
+        return None
+    words, used = fd.val(bs, "words"), fd.val(bs, "wordsInUse")
+    a = fd.get(words)
+    if a is None or a[0] != "P" or a[1] != 11:
+        return None
+    k = min(a[2], len(a[3]) // 8, used if used is not None else a[2])
+    return [sum(bin(w & ((1 << 64) - 1)).count("1") for w in struct.unpack(">%dq" % k, a[3][:8 * k])), pc]
+
+
+def hs_query(fd, oids):
+    """The query a failing thread was answering, when its frames work on a QueryOperation (or a Query): its map,
+    predicate, iteration type, projection, aggregator and partitions; and its result: the rows, the result size limit,
+    and the serialized size of a row and of them all, estimated from up to 32 rows spread over the list. None when no
+    frame works on a query."""
+    hm = fd.hm
+    op = qo = res = None
+    for oid in oids:
+        o = fd.inst(oid)
+        if o is None:
+            continue
+        cid, data = o
+        cn = hm.cname(cid)
+        if qo is None and cn.endswith(".Query") and hm.value(cid, data, "predicate") is not None:
+            qo = oid
+        q = hm.value(cid, data, "query")
+        if op is None and q and (fd.cls(q) or "").endswith(".Query"):
+            op, qo = oid, q
+        if res is None and cn.endswith(".QueryResult") and hm.value(cid, data, "rows") is not None:
+            res = oid
+    if op and res is None:
+        r = fd.val(op, "result")
+        if r and (fd.cls(r) or "").endswith(".QueryResult"):
+            res = r
+    if qo is None and res is None:
+        return None
+    out = {}
+    if op:
+        out["op"], out["opid"], out["name"] = fd.cls(op), "0x%x" % op, fd.string(fd.val(op, "name"))
+    if qo:
+        cid, data = fd.inst(qo)
+        f = lambda name: hm.value(cid, data, name)
+        it = f("iterationType")
+        out.update(qid="0x%x" % qo, map=fd.string(f("mapName")) if f("mapName") else None, pred=hs_pred_text(fd, f("predicate"))[:600],
+                   ptype=fd.cls(f("predicate")) if f("predicate") else None, it=fd.string(fd.val(it, "name")) if it else None,
+                   proj=hs_fn_text(fd, f("projection")), agg=hs_fn_text(fd, f("aggregator")), parts=hs_parts(fd, f("partitionIdSet")))
+    if res:
+        cid, data = fd.inst(res)
+        out["rid"] = "0x%x" % res
+        lim = hm.value(cid, data, "resultLimit")
+        out["limit"] = None if lim is None else "none" if lim == (1 << 63) - 1 or lim <= 0 else lim
+        lst = fd.inst(hm.value(cid, data, "rows") or 0)
+        if lst is not None:
+            n = hm.value(lst[0], lst[1], "size")
+            ed = fd.get(hm.value(lst[0], lst[1], "elementData") or 0)
+            out["rows"] = n
+            if n and ed is not None and ed[0] == "O":
+                ids = [e for e in ed[3][:min(n, len(ed[3]))] if e]
+                pick = ids[::max(1, len(ids) // 32)][:32]
+                sizes = []
+                for r in pick:
+                    ro = fd.inst(r)
+                    if ro is None or hm.value(ro[0], ro[1], "key") is None:
+                        continue
+                    b = 0
+                    for d in (hm.value(ro[0], ro[1], "key"), hm.value(ro[0], ro[1], "value")):
+                        a = fd.get(fd.val(d, "payload")) if d else None
+                        b += 4 + (a[2] if a is not None and a[0] == "P" else 0)     # the length, then the bytes
+                    sizes.append(b)
+                if sizes:
+                    avg = sum(sizes) / float(len(sizes))
+                    out.update(rowb=int(round(avg)), rowk=len(sizes), size=int(round(avg * n)))
     return out
 
 
@@ -10270,9 +10643,10 @@ def hs_threads(fd, hm, troots, marked):
     return out
 
 
-def hs_oome(fd, hm, marked, troots, jframes):
+def hs_oome(fd, hm, marked, troots, jframes, ref=4):
     """The thread that hit the OutOfMemoryError: its name, its stack (the frames below the mark: the allocation that
-    failed, then who asked for it), and what its frames refer to."""
+    failed, then who asked for it), what its frames refer to (each object with the frames the JVM lists it under), the
+    array being grown and an estimate of the size asked for, and the query it was answering."""
     ser, tser, fids = marked[0]
     real = fids[1:]
     tro = dict((t[1], t[0]) for t in troots)
@@ -10318,20 +10692,38 @@ def hs_oome(fd, hm, marked, troots, jframes):
                 if hm.is_sub(o[0], frames[k][0]):
                     home[oid] = min(home[oid], k) if frames[home[oid]][0] == frames[k][0] else k
                     break
-    per, grow = {}, None
+    # the frames the JVM lists each object under (its "Java frame" GC roots), whichever frame it is shown at
+    listed = {}
+    for jfn in sorted(by_frame):
+        k = jfn - shift
+        if 0 <= k < len(frames):
+            for oid in by_frame[jfn][:12]:
+                listed.setdefault(oid, []).append(k)
+    per, grow, ask = {}, None, None
     for oid in order:
         b = hs_brief(fd, oid)
         if b is not None and (b.get("t") or not b["c"].startswith(("java.lang.Object", "java.util.ArrayList$Itr"))):
+            b["at"] = listed.get(oid, [])
             per.setdefault(home[oid], []).append(b)
     locs = [[k, per[k][:8]] for k in sorted(per)]
     # the array being copied into a larger one: the top frame is Arrays.copyOf and refers to it
+    # (or the frames of it: copyOf(T[], int) calls copyOf(U[], int, Class), and the JVM can list the array under either)
     if frames and frames[0][0] == "java.util.Arrays" and frames[0][1].startswith("copyOf"):
-        tops = [fd.get(oid) for oid in by_frame.get(shift, [])]
-        arrs = [oid for oid, o in zip(by_frame.get(shift, []), tops) if o is not None and o[0] != "I"]
+        ntop = 1
+        while ntop < len(frames) and frames[ntop][0] == "java.util.Arrays":
+            ntop += 1
+        arrs = []
+        for jfn in range(shift, shift + ntop):
+            for oid in by_frame.get(jfn, ()):
+                o = fd.get(oid)
+                if o is not None and o[0] != "I" and oid not in arrs:
+                    arrs.append(oid)
         if len(arrs) == 1:
             grow = hs_brief(fd, arrs[0])
+            near = [oid for jfn in range(shift, shift + 6) for oid in by_frame.get(jfn, ()) if oid != arrs[0]]
+            ask = hs_ask(fd, frames, arrs[0], near, ref)
     return {"ser": tser, "trace": ser, "th": name, "frames": [f[3] for f in frames], "n": len(real), "locals": locs, "grow": grow,
-            "toid": "0x%x" % toid if toid else None}
+            "ask": ask, "query": hs_query(fd, order), "toid": "0x%x" % toid if toid else None}
 
 
 def hs_cp(fd, hm, caps, count_of, est, ref, ahdr):
@@ -10438,61 +10830,362 @@ def hs_cp(fd, hm, caps, count_of, est, ref, ahdr):
     return {"regs": out, "kinds": sorted(kinds.values(), key=lambda k: -k["bytes"]), "atomic": atomics, "bytes": total}
 
 
-def hs_owners(fd, hm, caps, inst, est, ref, ahdr, total_bytes, total_objects):
-    """What the instances of the classes with the most instances hold on their own, from a sample of each: rows of
-    {cls, n, shallow, per (bytes one holds, itself included), bytes (per x n), made (the classes that make up most of
-    it), in (the class of this list whose instances hold most of this one's)}."""
+def hs_list(fd, oid, depth=0):
+    """The elements of a List (ArrayList, an unmodifiable or synchronized wrapper, Arrays.asList, List.of): ids."""
+    o = fd.inst(oid) if oid else None
+    if o is None or depth > 4:
+        return ()
+    hm = fd.hm
+    cid, data = o
+    lay = hm.layout(cid)
+    if "elementData" in lay:
+        n = hm.value(cid, data, "size") or 0
+        return fd.all_ids(hm.value(cid, data, "elementData"))[:n]
+    for f in ("list", "c"):                     # Collections$UnmodifiableList, $SynchronizedList...
+        if f in lay and hm.value(cid, data, f):
+            return hs_list(fd, hm.value(cid, data, f), depth + 1)
+    for f in ("a", "elements"):                 # Arrays$ArrayList, ImmutableCollections$ListN
+        if f in lay:
+            return fd.all_ids(hm.value(cid, data, f))
+    return tuple(v for v in (hm.value(cid, data, "e0"), hm.value(cid, data, "e1")) if v)      # ImmutableCollections$List12
+
+
+def hs_map_entries(fd, oid, limit=1 << 20):
+    """Every entry of a map (HashMap, ConcurrentHashMap, or a set or wrapper over one): [(node, key, value)]."""
+    m = fd.map(oid)
+    if m is None:
+        return []
+    o = fd.inst(m["id"])
+    t = fd.hm.value(o[0], o[1], "table") if o else None
+    return fd.entries(fd.all_ids(t) if t else (), limit)
+
+
+def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
+    """The SQL cursors that clients keep open on this member (QueryClientStateRegistry.clientCursors): each one's client,
+    whether it is closed, its result's columns, the rows its result queue holds (the light job stops when the queue is
+    full and waits for the client to fetch them), and its statement (the SQL text its light job carries); then by
+    statement and by client, with what the rows take, estimated from a sample of them. nrows: JetSqlRow instances in the
+    dump; parts_too: find every tasklet of each cursor's job (for --heap-exact, which measures what each cursor keeps
+    alive). None when there is no cursor. The keys from _ are for --heap-exact (hs_sql_sum), not for the report."""
+    regs, sinks, job_of, started, eps, parts, plans = [], {}, {}, {}, {}, {}, {}
+    for cid, items in caps.items():
+        if hm.cname(cid) == "com.hazelcast.jet.sql.impl.processors.RootResultConsumerSink":
+            for oid, data in items:             # a light job's sink -> the result producer it writes into
+                sinks[oid] = hm.value(cid, data, "rootResultConsumer")
+    for cid, items in caps.items():
+        cn = hm.cname(cid)
+        if cn == HS_SQL_REG or cn.endswith(".QueryClientStateRegistry"):     # (its package in some versions)
+            regs.extend(oid for oid, _d in items)
+        elif cn == "com.hazelcast.jet.impl.execution.ProcessorTasklet":
+            for oid, data in items:             # every tasklet's job (--heap-exact); the sink's: the job's config (its SQL text)
+                ctx = hm.value(cid, data, "context")
+                prod = sinks.get(hm.value(cid, data, "processor"))
+                if not prod and not parts_too:
+                    continue
+                jid = fd.val(ctx, "jobId")
+                if jid is not None:
+                    parts.setdefault(jid, []).append(oid)
+                if not prod:
+                    continue
+                args = fd.val(fd.val(ctx, "jobConfig"), "arguments")
+                text = None
+                for _n, k, v in hs_map_entries(fd, args) if args else ():
+                    if fd.string(k) == "__sql.queryText":
+                        text = fd.string(v)
+                job_of[prod] = (jid, text)
+        elif cn == "com.hazelcast.jet.sql.impl.SqlPlanImpl$SelectPlan":
+            for _oid, data in items:            # a cached plan: its SQL text, by the row metadata its results share
+                plans[hm.value(cid, data, "rowMetadata")] = fd.string(hm.value(cid, data, "query"))
+        elif cn in ("com.hazelcast.jet.impl.LightMasterContext", "com.hazelcast.jet.impl.execution.ExecutionContext"):
+            for oid, data in items:
+                jid = hm.value(cid, data, "jobId")
+                parts.setdefault(jid, []).append(oid)
+                if cn.endswith("LightMasterContext"):
+                    started[jid] = hm.value(cid, data, "startTime")
+        elif cn == "com.hazelcast.client.impl.ClientEndpointImpl":
+            for oid, data in items:
+                u = fd.uuid(hm.value(cid, data, "clientUuid"))
+                if not u:
+                    continue
+                conn = hm.value(cid, data, "connection")
+                ra = fd.val(conn, "remoteAddress") if conn else None
+                ctype = fd.string(fd.val(conn, "connectionType")) if conn else None
+                labels = sorted(x for x in (fd.string(k) for _n, k, _v in hs_map_entries(fd, hm.value(cid, data, "labels"))) if x)
+                eps[u] = {"name": fd.string(hm.value(cid, data, "clientName")), "ver": fd.string(hm.value(cid, data, "clientVersion")),
+                          "type": LV_CONN_TYPES.get(ctype, ctype) if ctype else None, "labels": labels[:8],
+                          "addr": "%s:%s" % (fd.string(fd.val(ra, "host")), fd.val(ra, "port")) if ra and fd.val(ra, "host") else None,
+                          "since": hm.value(cid, data, "creationTime"), "destroyed": bool(hm.value(cid, data, "destroyed"))}
+    if not regs:
+        return None
+    curs = []
+    for reg in regs:
+        for _n, qid, st in hs_map_entries(fd, fd.val(reg, "clientCursors")):
+            o = fd.inst(st)
+            if o is None:
+                continue
+            cid, data = o
+            res = hm.value(cid, data, "sqlResult")
+            c = {"client": fd.uuid(hm.value(cid, data, "clientId")), "closed": bool(hm.value(cid, data, "closed")),
+                 "at": hm.value(cid, data, "createdAt"), "id": "0x%x" % st, "rows": 0, "cap": 0, "names": [], "types": [], "ncol": None,
+                 "sql": None, "start": None, "stream": bool(fd.val(res, "isInfiniteRows")) if res else False, "row_ids": [], "job": None,
+                 "own": []}
+            md = fd.val(res, "rowMetadata") if res else None
+            if md:
+                ids = hs_list(fd, fd.val(md, "columns"))
+                c["ncol"] = len(ids)
+                for e in ids:
+                    c["names"].append(fd.string(fd.val(e, "name")) or "?")
+                    c["types"].append(fd.string(fd.val(fd.val(e, "type"), "name")) or "?")
+            prod = fd.val(res, "rootResultConsumer") if res else None
+            q = fd.val(prod, "rows") if prod else None
+            if q:
+                head, tail, cap = fd.val(q, "head") or 0, fd.val(q, "tail") or 0, fd.val(q, "capacity") or 0
+                c["rows"], c["cap"] = max(0, tail - head), cap
+                arr = fd.val(fd.val(q, "buffer"), "array")
+                elems = fd.get(arr)
+                if elems is not None and elems[0] == "O" and cap and c["rows"]:
+                    for k in (0, c["rows"] // 2):
+                        if k < c["rows"]:
+                            j = (head + k) & (cap - 1) if cap & (cap - 1) == 0 else (head + k) % cap
+                            if j < len(elems[3]) and elems[3][j]:
+                                c["row_ids"].append(elems[3][j])
+            job = job_of.get(prod) if prod else None
+            if job:
+                c["sql"], c["start"], c["job"] = job[1], started.get(job[0]), job[0]
+            if not c["sql"] and md in plans:    # the job is over (all its rows are in the queue): the cached plan
+                c["sql"] = plans[md]
+            # what only this cursor keeps: its result producer, and its light job (which waits for the client)
+            c["own"] = ([prod] if prod else []) + (parts.get(job[0], []) if job else [])
+            curs.append(c)
+    if not curs:
+        return None
+    # the size of a row: a few rows of cursors spread over the statements and clients, followed reference by reference
+    order = sorted((c for c in curs if c["row_ids"]), key=lambda c: (hs_sql_key(c), c["client"] or "", c["at"] or 0))
+    pick = order[::max(1, len(order) // HS_SAMPLES)][:HS_SAMPLES]
+    roots, of = [], []
+    for c in pick:
+        for r in c["row_ids"][:HS_SQL_ROWS]:
+            roots.append(r)
+            of.append(hs_sql_key(c))
+    per_stmt, all_rows = {}, []
+    for d, k in zip(hs_deep(fd, roots, est, ref, ahdr) if roots else [], of):
+        if d is not None:
+            per_stmt.setdefault(k, []).append(d[0])
+            all_rows.append(d[0])
+    avg_all = sum(all_rows) / float(len(all_rows)) if all_rows else 0.0
+    # the rows the light jobs hold in flight (between their processors): the JetSqlRows not in a result queue, shared out
+    # evenly over the cursors with a job (an estimate; --heap-exact counts what each job holds)
+    queued = sum(c["rows"] for c in curs)
+    fly = max(0, (nrows or 0) - queued)
+    with_job = sum(1 for c in curs if c["job"] is not None)
+    for c in curs:
+        k = hs_sql_key(c)
+        rb = per_stmt.get(k)
+        c["row_b"] = sum(rb) / float(len(rb)) if rb else avg_all
+        c["fly"] = fly / float(with_job) if with_job and c["job"] is not None else 0.0
+        c["bytes"] = int(round((c["rows"] + c["fly"]) * c["row_b"])) + ((ahdr + c["cap"] * ref + 7) & ~7 if c["cap"] else 0)
+    out = {"n": len(curs), "open": sum(1 for c in curs if not c["closed"]), "rows": queued, "fly": fly, "all_rows": nrows,
+           "row_b": int(round(avg_all)), "sampled": len(all_rows), "regs": len(regs), "epoch": epoch, "exact": False,
+           "_curs": curs, "_eps": eps, "_per_stmt": dict((k, len(v)) for k, v in per_stmt.items())}
+    hs_sql_sum(out)
+    return out
+
+
+def hs_sql_key(c):
+    """What tells a cursor's statement: its SQL text, else its columns."""
+    return c["sql"] or ("columns: " + ", ".join(c["names"]) if c["names"] else "?")
+
+
+def hs_sql_sum(out):
+    """The cursors of hs_sql by statement and by client (again after --heap-exact has measured each one)."""
+    curs, eps = out["_curs"], out["_eps"]
+    stmts, clients = {}, {}
+    for c in curs:
+        k = hs_sql_key(c)
+        s_ = stmts.get(k)
+        if s_ is None:
+            s_ = stmts[k] = {"sql": c["sql"], "cols": c["ncol"], "names": c["names"][:40], "types": c["types"][:40], "n": 0, "open": 0,
+                             "rows": 0, "fly": 0.0, "bytes": 0, "clients": set(), "stream": c["stream"], "row_b": int(round(c["row_b"])),
+                             "sampled": out["_per_stmt"].get(k, 0)}
+        s_["n"] += 1
+        s_["open"] += not c["closed"]
+        s_["rows"] += c["rows"]
+        s_["fly"] += c["fly"]
+        s_["bytes"] += c["bytes"]
+        s_["clients"].add(c["client"])
+        u = c["client"] or "?"
+        cl = clients.get(u)
+        if cl is None:
+            e = eps.get(u) or {}
+            cl = clients[u] = {"uuid": u, "name": e.get("name"), "type": e.get("type"), "ver": e.get("ver"), "addr": e.get("addr"),
+                               "labels": e.get("labels") or [], "since": e.get("since"), "gone": u not in eps or e.get("destroyed", False),
+                               "n": 0, "open": 0, "rows": 0, "fly": 0.0, "bytes": 0, "first": None, "last": None, "stmts": set()}
+        cl["n"] += 1
+        cl["open"] += not c["closed"]
+        cl["rows"] += c["rows"]
+        cl["fly"] += c["fly"]
+        cl["bytes"] += c["bytes"]
+        cl["stmts"].add(k)
+        if c["start"]:
+            cl["first"] = min(cl["first"] or c["start"], c["start"])
+            cl["last"] = max(cl["last"] or 0, c["start"])
+    keys = sorted(stmts, key=lambda k: -stmts[k]["bytes"])
+    for k in keys:
+        stmts[k]["clients"] = len(stmts[k]["clients"])
+        stmts[k]["fly"] = int(round(stmts[k]["fly"]))
+    for cl in clients.values():
+        cl["stmts"] = sorted(keys.index(k) for k in cl["stmts"])
+        cl["fly"] = int(round(cl["fly"]))
+    ats = [c["at"] for c in curs if c["at"] is not None]
+    starts = [c["start"] for c in curs if c["start"]]
+    out.update(bytes=sum(c["bytes"] for c in curs), span_ns=(max(ats) - min(ats)) if len(ats) > 1 else None,
+               first=min(starts) if starts else None, last=max(starts) if starts else None, stmts=[stmts[k] for k in keys],
+               clients=sorted(clients.values(), key=lambda c: (-c["bytes"], -c["n"])),
+               cursors=[dict((x, c[x]) for x in ("client", "closed", "rows", "cap", "bytes", "start", "id")) for c in
+                        sorted(curs, key=lambda c: -c["bytes"])[:500]])
+    return out
+
+
+def hs_join(a, b, m, rnd):
+    """Two neighbouring parts of the dump as one: [their instances, a uniform sample of up to m of them], from the
+    samples of each (each draw from either part by the instances it has left)."""
+    ra, rb = a[0], b[0]
+    pa, pb = list(a[1]), list(b[1])
+    rnd.shuffle(pa)
+    rnd.shuffle(pb)
+    out = []
+    while len(out) < m and (pa or pb):
+        if pa and (not pb or rnd.random() * (ra + rb) < ra):
+            out.append(pa.pop())
+            ra -= 1
+        else:
+            out.append(pb.pop())
+            rb -= 1
+    return [a[0] + b[0], out]
+
+
+def hs_pick(st, k, rnd):
+    """Up to k instances of a class to follow, from its parts of the dump (stratified sampling: every part gives one at
+    least, the rest go to the parts with the most instances): [(id, data, how many instances it stands for, part)]."""
+    st = list(st)
+    while len(st) > k:                  # the two neighbours with the fewest instances together become one
+        j = min(range(len(st) - 1), key=lambda i: st[i][0] + st[i + 1][0])
+        st[j:j + 2] = [hs_join(st[j], st[j + 1], max(len(st[j][1]), len(st[j + 1][1])), rnd)]
+    st = [x for x in st if x[1]]
+    alloc = [1] * len(st)
+    for _ in range(k - len(st)):
+        j = max(range(len(st)), key=lambda i: st[i][0] / float(alloc[i]) if alloc[i] < len(st[i][1]) else -1.0) if st else None
+        if j is None or alloc[j] >= len(st[j][1]):
+            break
+        alloc[j] += 1
+    out = []
+    for j, (x, a) in enumerate(zip(st, alloc)):
+        for oid, data in rnd.sample(x[1], a):
+            out.append((oid, data, x[0] / float(a), j))
+    return out
+
+
+def hs_spread(got):
+    """The variance of a stratified estimate of a total: got [(value, instances it stands for, part)] in the order of
+    the parts. Parts with one value are taken together with their neighbours until two values at least (collapsed
+    strata: the variance comes out larger than it is, not smaller)."""
+    groups, cur = [], []
+    for j in sorted(set(g[2] for g in got)):
+        cur.extend(g for g in got if g[2] == j)
+        if len(cur) >= 2:
+            groups.append(cur)
+            cur = []
+    if cur:
+        if groups:
+            groups[-1].extend(cur)
+        else:
+            groups.append(cur)
+    var = 0.0
+    for g in groups:
+        k = len(g)
+        if k < 2:
+            continue
+        n = sum(w for _v, w, _j in g)
+        m = sum(v * w for v, w, _j in g) / n
+        var += n * n * (sum(w * (v - m) ** 2 for v, w, _j in g) / n * k / (k - 1)) / k * max(0.0, 1.0 - k / n)
+    return var
+
+
+def hs_owners(fd, hm, strata, inst, est, ref, ahdr, total_bytes, total_objects, kinds):
+    """What the instances of the classes with the most instances hold on their own, estimated from a sample of each:
+    HS_SAMPLES instances picked at random from all over the dump (stratified by where they are in it), each followed
+    through its references (hs_deep), each standing for the instances of its part of the dump. Rows of {cls, n, shallow,
+    per (bytes one holds, itself included, on average), bytes (all of them), lo, hi (a 95% range), typ (what the median
+    one holds), made (what it is made of, per instance), cut (a kind of object counted at most what the dump holds of
+    it), capped (a followed instance reaches more than HS_DEEP_CAP objects), samples, in (the class of this list whose
+    instances hold most of this one's)}. kinds: what the dump holds of each kind of object (class id; -type for the
+    arrays of a basic type), exactly."""
     floor = max(2000, total_objects // 5000)
-    cands = sorted(((n, cid) for cid, n in inst.items() if n >= floor and cid in caps and len(caps[cid]) >= 4
+    cands = sorted(((n, cid) for cid, n in inst.items() if n >= floor and cid in strata and sum(len(x[1]) for x in strata[cid]) >= 4
                     and not hm.cname(cid).startswith(HS_JDK)), reverse=True)[:HS_OWNERS]
     if not cands:
         return []
-    roots, rank, plan = [], [], []
-    for k, (n, cid) in enumerate(cands):
-        items = caps[cid]
-        step = max(1, len(items) // HS_SAMPLES)
-        pick = items[::step][:HS_SAMPLES]
-        plan.append((cid, n, len(roots), len(pick)))
-        for oid, _data in pick:
-            roots.append(oid)
-            rank.append(k)
-    for cid, _n, _at, _k in plan:
-        for oid, data in caps[cid]:
-            fd.known.setdefault(oid, ("I", cid, data))
-    # each class on its own (rank apart would hand what two classes share to the first one): one walk per class
+    # each class on its own (rank apart would hand what two classes share to the first one): one walk per class; a class
+    # whose instances reach few objects each (a HeapData and its byte[]) has twice as many of them followed
     rows = []
-    cset = dict((cid, i) for i, (cid, n, at, k) in enumerate(plan))
-    for cid, n, at, k in plan:
-        deep = [d for d in hs_deep(fd, roots[at:at + k], est, ref, ahdr) if d is not None]
-        if not deep:
+    cset = set(cid for _n, cid in cands)
+    for n, cid in cands:
+        for k in (HS_SAMPLES, 2 * HS_SAMPLES):
+            pick = hs_pick(strata[cid], k, random.Random(total_objects + 7919 * k + cid))     # the same each time fd.run asks again
+            for oid, data, _w, _j in pick:
+                fd.known.setdefault(oid, ("I", cid, data))
+            got = [(d, p[2], p[3]) for d, p in zip(hs_deep(fd, [p[0] for p in pick], est, ref, ahdr), pick) if d is not None]
+            if not got or len(pick) < k or sum(d[1] for d, _w, _j in got) > 16 * len(got):
+                break
+        if not got:
             continue
-        per = sum(d[0] for d in deep) / float(len(deep))
-        by = {}
-        for d in deep:
+        w_all = sum(w for _d, w, _j in got)
+        scale = n / w_all                   # instances that are not in the file: the others stand for them too
+        by, inside = {}, {}
+        for d, w, _j in got:
             for key, b in d[2].items():
-                by[key] = by.get(key, 0) + b
-        made = sorted(((b / float(len(deep)), key) for key, b in by.items()), reverse=True)
-        inside = {}
-        for d in deep:
-            for key, b in d[2].items():
+                by[key] = by.get(key, 0) + b * w * scale
                 if key in cset and key != cid:
-                    inside[key] = inside.get(key, 0) + b / float(est.get(key, 16) or 16)
-        rows.append({"cid": cid, "cls": hm.cname(cid), "n": n, "shallow": n * est.get(cid, 0), "per": int(round(per)),
-                     "bytes": int(round(per * n)), "capped": any(d[3] for d in deep), "samples": len(deep),
-                     "made": [[HPROF_PRIM.get(-key, "?[]") if key < 0 else hm.cname(key), int(round(b))] for b, key in made[:6]],
-                     "holds": dict((key, v / float(len(deep))) for key, v in inside.items())})
-    # a class whose instances are (mostly) inside another one's: Long2ObjectHashMap inside Semaphore
+                    inside[key] = inside.get(key, 0) + b / float(est.get(key, 16) or 16) * w * scale / n
+        raw = sum(by.values())
+        cut = False
+        for key, b in by.items():           # no kind of object counts for more than the dump holds of it
+            lim = kinds.get(key)
+            if lim is not None and b > lim * 1.000001 + 64:
+                by[key], cut = lim, True
+        tot = min(sum(by.values()), total_bytes)
+        # a 95% range from how much the followed instances differ, part by part of the dump, within what the instances
+        # hold of themselves and what the dump holds
+        half = 2.0 * math.sqrt(hs_spread([(d[0], w * scale, j) for d, w, j in got])) * (tot / raw if raw else 1.0)
+        own = n * est.get(cid, 0)
+        srt, acc, typ = sorted((d[0], w) for d, w, _j in got), 0.0, None
+        for v, w in srt:
+            acc += w
+            if typ is None and acc >= w_all / 2.0:
+                typ = v
+        made = sorted(((b, key) for key, b in by.items()), reverse=True)
+        rows.append({"cid": cid, "cls": hm.cname(cid), "n": n, "shallow": own, "per": int(round(tot / float(n))), "bytes": int(round(tot)),
+                     "lo": int(round(min(tot, max(own, tot - half)))), "hi": int(round(min(total_bytes, max(tot, tot + half)))),
+                     "typ": typ, "cut": cut, "capped": any(d[3] for d, _w, _j in got), "samples": len(got),
+                     "made": [[HPROF_PRIM.get(-key, "?[]") if key < 0 else hm.cname(key), int(round(b / float(n)))] for b, key in made[:6]],
+                     "holds": inside})
+    # a class whose instances are (mostly) inside another one's: Long2ObjectHashMap inside Semaphore, HeapData inside
+    # JetSqlRow (by the instances it holds, so a few large ones do not decide)
     byc = dict((r["cid"], r) for r in rows)
     for r in rows:
         for key, per_one in r["holds"].items():
             y = byc.get(key)
-            if y is not None and per_one * r["n"] >= 0.5 * y["n"] and r["bytes"] > y["bytes"]:
-                if "in" not in y or byc[y["inc"]]["bytes"] < r["bytes"]:
-                    y["in"], y["inc"] = r["cls"], r["cid"]
+            if y is None or y.get("inc") == r["cid"] or byc[r["cid"]].get("inc") == key:
+                continue
+            share = per_one * r["n"] / float(y["n"])
+            if share >= 0.5 and (r["n"] < y["n"] or r["bytes"] > y["bytes"]) and share > y.get("share", 0):
+                y["in"], y["inc"], y["share"] = r["cls"], r["cid"], share
     for r in rows:
         r.pop("holds", None)
         r.pop("inc", None)
         r.pop("cid", None)
+        if "share" in r:
+            r["share"] = round(min(1.0, r["share"]), 3)
     rows.sort(key=lambda r: -r["bytes"])
     return rows
 
@@ -10524,10 +11217,564 @@ def hs_static(hm, statics, cls, field):
     return None
 
 
-def hprof_scan(path, seconds=120, jobs=None, note=None):
+# ---- --heap-exact: what the instances of a class keep alive, exactly (their retained size, as Eclipse MAT has it for a
+# set of objects: what nothing but them leads to from the GC roots). Every object gets a mask: bit 15 when the GC roots
+# reach it, bit k when they reach it without going through an instance of candidate class k; an object with bit 15 and
+# not bit k is kept alive by class k. The masks only grow, so the order of the work does not matter: the heap is cut into
+# groups of stretches (in file order) that workers take in rounds, each one passing the masks along the references
+# inside its group and sending the rest to the groups they point into; when few are left in flight (a long chain that
+# hops across the heap), the main process follows them itself, object by object.
+HX_GROUP = 16 << 20             # heap data per group
+HX_READ = 4 << 20               # the most read of a stretch at once
+HX_LOW = 20000                  # masks in flight: at most this many, the main process follows them itself...
+HX_HIGH = 400000                # ... until this many pile up, or it has followed this many objects:
+HX_STEPS = 500000
+HX_CACHE = 4096                 # stretches the main process keeps read, then
+HX_LIVE = 0x8000
+HX_SHARED = 0xFFFF              # an object two owners reach (or the GC roots and an owner)
+HX = {}
+
+
+def hx_plan(blocks):
+    """The stretches in file order (pos, len, objects, group, the first object's place in its group), the groups
+    [(first stretch, past the last, objects)], and the stretches by address for finding an object (lows, highs, the
+    highest so far, stretch)."""
+    n = len(blocks) // 6
+    order = sorted(range(n), key=lambda i: blocks[6 * i])
+    pos, ln, nob, lo, hi = (array.array("Q", (blocks[6 * i + k] for i in order)) for k in (0, 1, 4, 2, 3))
+    grp, base, groups = array.array("I"), array.array("I"), []
+    s0 = acc = cnt = 0
+    for s in range(n):
+        if acc and acc + ln[s] > HX_GROUP:
+            groups.append((s0, s, cnt))
+            s0, acc, cnt = s, 0, 0
+        grp.append(len(groups))
+        base.append(cnt)
+        cnt += nob[s]
+        acc += ln[s]
+    if n:
+        groups.append((s0, n, cnt))
+    by = sorted(range(n), key=lambda s: lo[s])
+    los, his, ords, mx, m = array.array("Q"), array.array("Q"), array.array("I"), array.array("Q"), 0
+    for s in by:
+        los.append(lo[s])
+        his.append(hi[s])
+        ords.append(s)
+        m = max(m, hi[s])
+        mx.append(m)
+    return (pos, ln, nob, grp, base), groups, (los, his, mx, ords)
+
+
+def hx_refoffs(hm):
+    """class id -> the offsets of the references in an instance's data (its own fields, then its superclasses')."""
+    out = {}
+    for cid in hm.cdump:
+        offs, off, c, depth = [], 0, cid, 0
+        while c and depth < 60:
+            d = hm.cdump.get(c)
+            if d is None:
+                break
+            for t in d[1]:
+                if t == 2:
+                    offs.append(off)
+                    off += hm.ids
+                else:
+                    off += HPROF_TYPES.get(t, 0)
+            c = d[0]
+            depth += 1
+        if offs:
+            out[cid] = tuple(offs)
+    return out
+
+
+def hx_setup(path, ids, est, ref, ahdr, refoffs, classes, cand, st, groups, route, block, fixed=None):
+    hs_setup(path, ids, {}, {}, ref, ahdr, False, block)
+    idc = "Q" if ids == 8 else "I"
+    HX.clear()
+    HX.update(path=path, ids=ids, idc=idc, est=est, ref=ref, ahdr=ahdr, refoffs=refoffs, classes=classes, cand=cand, st=st,
+              groups=groups, route=route, fixed=fixed or {}, u_id=struct.Struct(">" + idc).unpack_from,
+              u_inst=struct.Struct(">%sI%sI" % (idc, idc)).unpack_from, u_oarr=struct.Struct(">%sII%s" % (idc, idc)).unpack_from,
+              u_parr=struct.Struct(">%sIIB" % idc).unpack_from, root_len=dict((t, HS_ROOT_LEN[t] * ids + HS_ROOT_EXTRA[t]) for t in HS_ROOT_LEN))
+
+
+def hx_where(oid):
+    """The stretches whose addresses hold this id (one, as a rule)."""
+    los, his, mx, ords = HX["route"]
+    out, j = [], bisect.bisect_right(los, oid) - 1
+    while j >= 0 and mx[j] >= oid and len(out) < 8:
+        if his[j] >= oid:
+            out.append(ords[j])
+        j -= 1
+    return out
+
+
+def hx_read(f, s, refs=True):
+    """The objects of stretch s, in file order: (ids, kinds (class id; array class id; -type), and with refs the sources
+    of their references (instance data, ids, or [file position, count] for an array too long to keep), else their
+    sizes)."""
+    g = HX
+    pos, ln, nob = g["st"][0][s], g["st"][1][s], g["st"][2][s]
+    ids_, idc, est, ref, ahdr, refoffs = g["ids"], g["idc"], g["est"], g["ref"], g["ahdr"], g["refoffs"]
+    u_inst, u_oarr, u_parr, root_len = g["u_inst"], g["u_oarr"], g["u_parr"], g["root_len"]
+    h_inst, h_oarr, h_parr = 1 + 2 * ids_ + 8, 1 + 2 * ids_ + 8, 1 + ids_ + 9
+    tsize, est_get, has_refs = HPROF_TYPES, est.get, refoffs.__contains__
+    end = pos + ln
+    f.seek(pos)
+    buf, base, q = f.read(min(ln, HX_READ)), pos, 0
+    lim, more = len(buf) - 64, pos + len(buf) < end
+    oids, kinds, third = [], [], []
+    o_add, k_add, t_add = oids.append, kinds.append, third.append
+    k = 0
+    while k < nob:
+        if q > lim and more:                # the next record's head: read on from it
+            base += q
+            if base >= end:
+                break
+            f.seek(base)
+            buf, q = f.read(min(end - base, HX_READ)), 0
+            lim, more = len(buf) - 64, base + len(buf) < end
+        if q >= len(buf):
+            break
+        t = buf[q]
+        if t == 0x21:
+            oid, _s, cid, n = u_inst(buf, q + 1)
+            dq = q + h_inst
+            q = dq + n
+            o_add(oid)
+            k_add(cid)
+            if not refs:
+                t_add(est_get(cid, 0))
+            elif has_refs(cid):
+                if q <= len(buf):
+                    t_add(buf[dq:q])
+                else:
+                    f.seek(base + dq)
+                    t_add(f.read(n))
+            else:
+                t_add(None)
+            k += 1
+        elif t == 0x22:
+            oid, _s, n, acid = u_oarr(buf, q + 1)
+            dq = q + h_oarr
+            q = dq + n * ids_
+            o_add(oid)
+            k_add(acid)
+            if not refs:
+                t_add((ahdr + n * ref + 7) & ~7)
+            elif not n:
+                t_add(None)
+            elif q <= len(buf):
+                t_add(struct.unpack_from(">%d%s" % (n, idc), buf, dq))
+            else:
+                t_add([base + dq, n])
+            k += 1
+        elif t == 0x23:
+            oid, _s, n, et = u_parr(buf, q + 1)
+            nb = n * tsize.get(et, 1)
+            q += h_parr + nb
+            o_add(oid)
+            k_add(-et)
+            t_add((ahdr + nb + 7) & ~7 if not refs else None)
+            k += 1
+        elif t == 0x20:
+            try:
+                q = hs_class_dump(buf, q)[0]
+            except (struct.error, IndexError):
+                if not more or q == 0:
+                    break
+                base += q
+                f.seek(base)
+                buf, q = f.read(min(end - base, max(HX_READ, 2 * len(buf)))), 0
+                lim, more = len(buf) - 64, base + len(buf) < end
+        else:
+            n = root_len.get(t)
+            if n is None:
+                break
+            q += 1 + n
+    return oids, kinds, third
+
+
+def hx_refs(f, kind, x):
+    """The ids an object refers to, from what hx_read kept of it."""
+    if x is None:
+        return ()
+    if type(x) is bytes:
+        u_id = HX["u_id"]
+        return [u_id(x, off)[0] for off in HX["refoffs"].get(kind, ())]
+    if type(x) is tuple:
+        return x
+    return hx_far(f, x[0], x[1])
+
+
+def hx_far(f, at, n):
+    """The ids of an object array too long to keep, read from the file a part at a time."""
+    ids_, idc, k = HX["ids"], HX["idc"], 0
+    while k < n:
+        m = min(n - k, 1 << 20)
+        f.seek(at + k * ids_)
+        raw = f.read(m * ids_)
+        m = len(raw) // ids_
+        if not m:
+            return
+        yield from struct.unpack(">%d%s" % (m, idc), raw[:m * ids_])
+        k += m
+
+
+def hx_group(f, gi, refs=True):
+    """hx_read over the stretches of group gi, together (a stretch the end of the file cuts keeps its places)."""
+    s0, s1, _n = HX["groups"][gi]
+    oids, kinds, third = [], [], []
+    nobs = HX["st"][2]
+    for s in range(s0, s1):
+        a, b, c = hx_read(f, s, refs)
+        nob = nobs[s]
+        if len(a) < nob:
+            a.extend([0] * (nob - len(a)))
+            b.extend([0] * (nob - len(b)))
+            c.extend([None if refs else 0] * (nob - len(c)))
+        oids.extend(a)
+        kinds.extend(b)
+        third.extend(c)
+    return oids, kinds, third
+
+
+def hx_task(job):
+    """A worker's round on one group: take the masks (and owners) sent to it, pass them along the references inside the
+    group, and send on those that leave it: (group, its masks, its owners, {group: (ids, masks, owners)}, objects
+    that changed)."""
+    gi, mb, lb, qi, qb, ql = job
+    idc, classes, grp, cand, refoffs, u_id, fixed = HX["idc"], HX["classes"], HX["st"][3], HX["cand"], HX["refoffs"], HX["u_id"], HX["fixed"]
+    masks = array.array("H")
+    masks.frombytes(mb)
+    labs = None
+    if fixed:
+        labs = array.array("H")
+        labs.frombytes(lb)
+    out, grew = {}, 0
+    with open(HX["path"], "rb") as f:
+        oids, kinds, src = hx_group(f, gi)
+        idx = dict(zip(oids, range(len(oids))))
+        idx.pop(0, None)
+        ins, inb = array.array(idc), array.array("H")
+        ins.frombytes(qi)
+        inb.frombytes(qb)
+        inl = array.array("H")
+        inl.frombytes(ql)
+        work = []
+        if labs is None:
+            for oid, b in zip(ins, inb):
+                i = idx.get(oid)
+                if i is not None:
+                    nb = masks[i] | (b & ~cand.get(kinds[i], 0))
+                    if nb != masks[i]:
+                        masks[i] = nb
+                        work.append(i)
+        else:
+            for oid, b, lab in zip(ins, inb, inl):
+                i = idx.get(oid)
+                if i is not None:
+                    nb = masks[i] | (b & ~cand.get(kinds[i], 0))
+                    a_ = labs[i]
+                    nl = fixed.get(oid) or (a_ if lab == 0 or a_ == lab else lab if a_ == 0 else HX_SHARED)
+                    if nb != masks[i] or nl != a_:
+                        masks[i] = nb
+                        labs[i] = nl
+                        work.append(i)
+        while work:
+            i = work.pop()
+            m = masks[i]
+            lab = labs[i] if labs is not None else 0
+            grew += 1
+            x = src[i]
+            if x is None:
+                continue
+            if type(x) is bytes:
+                rs = [u_id(x, off)[0] for off in refoffs[kinds[i]]]
+            elif type(x) is tuple:
+                rs = x
+            else:
+                rs = hx_far(f, x[0], x[1])
+            for r in rs:
+                if not r or r in classes:
+                    continue
+                j = idx.get(r)
+                if j is not None:
+                    nb = masks[j] | (m & ~cand.get(kinds[j], 0))
+                    if labs is None:
+                        if nb != masks[j]:
+                            masks[j] = nb
+                            work.append(j)
+                    else:
+                        a_ = labs[j]
+                        nl = fixed.get(r) or (a_ if lab == 0 or a_ == lab else lab if a_ == 0 else HX_SHARED)
+                        if nb != masks[j] or nl != a_:
+                            masks[j] = nb
+                            labs[j] = nl
+                            work.append(j)
+                elif labs is None:
+                    out[r] = out.get(r, 0) | m
+                else:
+                    o = out.get(r)
+                    if o is None:
+                        out[r] = (m, lab)
+                    else:
+                        a_ = o[1]
+                        out[r] = (o[0] | m, a_ if lab == 0 or a_ == lab else lab if a_ == 0 else HX_SHARED)
+    sent = {}
+    for r, v in out.items():
+        b, lab = (v, 0) if labs is None else v
+        done = None
+        for s in hx_where(r):
+            gg = grp[s]
+            if gg == gi or gg == done:
+                continue
+            done = gg
+            box = sent.get(gg)
+            if box is None:
+                box = sent[gg] = (array.array(idc), array.array("H"), array.array("H"))
+            box[0].append(r)
+            box[1].append(b)
+            if labs is not None:
+                box[2].append(lab)
+    return (gi, masks.tobytes(), labs.tobytes() if labs is not None else b"",
+            dict((gg, (x.tobytes(), y.tobytes(), z.tobytes())) for gg, (x, y, z) in sent.items()), grew)
+
+
+def hx_sum(job):
+    """A group's share of the answer: (live objects, live bytes, {bit: [objects, bytes, {kind: bytes}, {candidate
+    class: instances}]}, {candidate class: live instances}, {owner: [objects, bytes]})."""
+    gi, mb, lb = job
+    masks = array.array("H")
+    masks.frombytes(mb)
+    labs = None
+    if lb:
+        labs = array.array("H")
+        labs.frombytes(lb)
+    cand = HX["cand"]
+    full = 0
+    for b in cand.values():
+        full |= b
+    with open(HX["path"], "rb") as f:
+        _oids, kinds, sizes = hx_group(f, gi, False)
+    ln = lb_ = 0
+    per, alive, owned = {}, {}, {}
+    for i, m in enumerate(masks):
+        if not m & HX_LIVE:
+            continue
+        sz = sizes[i]
+        ln += 1
+        lb_ += sz
+        if labs is not None:
+            lab = labs[i]
+            if 0 < lab < HX_SHARED:
+                o = owned.get(lab)
+                if o is None:
+                    o = owned[lab] = [0, 0]
+                o[0] += 1
+                o[1] += sz
+        if kinds[i] in cand:
+            alive[kinds[i]] = alive.get(kinds[i], 0) + 1
+        miss = full & ~m
+        while miss:
+            b = miss & -miss
+            miss ^= b
+            p = per.get(b)
+            if p is None:
+                p = per[b] = [0, 0, {}, {}]
+            p[0] += 1
+            p[1] += sz
+            k = kinds[i]
+            p[2][k] = p[2].get(k, 0) + sz
+            if k in cand:
+                p[3][k] = p[3].get(k, 0) + 1
+    return gi, ln, lb_, per, alive, owned
+
+
+def hx_direct(f, work, masks, labs, cache, deadline):
+    """The main process follows the masks in flight itself, object by object (a chain that hops across the heap would
+    take a round per hop otherwise), until none is left, too many pile up or it has followed HX_STEPS objects. False
+    when the time is up."""
+    st, classes, cand, fixed = HX["st"], HX["classes"], HX["cand"], HX["fixed"]
+    grp, base = st[3], st[4]
+    steps = 0
+    while work and len(work) <= HX_HIGH and steps < HX_STEPS:
+        oid, bits, lab = work.pop()
+        steps += 1
+        if (steps & 4095) == 0 and time.time() > deadline:
+            return False
+        for s in hx_where(oid):
+            P = cache.get(s)
+            if P is None:
+                if len(cache) >= HX_CACHE:
+                    cache.popitem(last=False)
+                r = hx_read(f, s)
+                P = cache[s] = (dict(zip(r[0], range(len(r[0])))), r[1], r[2])
+            else:
+                cache.move_to_end(s)
+            j = P[0].get(oid)
+            if j is None:
+                continue
+            g = grp[s]
+            M, li = masks[g], base[s] + j
+            nb = M[li] | (bits & ~cand.get(P[1][j], 0))
+            nl = 0
+            if labs is not None:
+                a_ = labs[g][li]
+                nl = fixed.get(oid) or (a_ if lab == 0 or a_ == lab else lab if a_ == 0 else HX_SHARED)
+            if nb != M[li] or (labs is not None and nl != labs[g][li]):
+                M[li] = nb
+                if labs is not None:
+                    labs[g][li] = nl
+                for r in hx_refs(f, P[1][j], P[2][j]):
+                    if r and r not in classes:
+                        work.append((r, nb, nl))
+            break
+    return True
+
+
+def hx_exact(path, hm, blocks, seeds, cands, inst, est, ref, ahdr, block, jobs, deadline, note=None, fixed=None):
+    """What the instances of each candidate class keep alive, exactly: {rows, live: [objects, bytes], rounds, secs,
+    owned}, or None when the time is up. cands: class ids (15 at most); inst: instances per class id. fixed: object id
+    -> owner (1 to 65534) for sets of objects that do not overlap (the parts of an SQL cursor): owned is then {owner:
+    [objects, bytes]} of what only those objects keep alive, each object with one owner, or none when two reach it."""
+    started = time.time()
+    st, groups, route = hx_plan(blocks)
+    cand = dict((cid, 1 << k) for k, cid in enumerate(cands[:15]))
+    fixed = dict(fixed or {})
+    args = (path, hm.ids, est, ref, ahdr, hx_refoffs(hm), frozenset(hm.cdump), cand, st, groups, route, block, fixed)
+    hx_setup(*args)
+    idc, full = HX["idc"], HX_LIVE
+    for b in cand.values():
+        full |= b
+    masks = [array.array("H", bytes(2 * g[2])) for g in groups]
+    labs = [array.array("H", bytes(2 * g[2])) for g in groups] if fixed else None
+    inbox = {}
+
+    def post(gg, oid, bits, lab):
+        box = inbox.get(gg)
+        if box is None:
+            box = inbox[gg] = (array.array(idc), array.array("H"), array.array("H"))
+        box[0].append(oid)
+        box[1].append(bits)
+        if fixed:
+            box[2].append(lab)
+    for oid in set(seeds):
+        if oid:
+            for gg in set(st[3][s] for s in hx_where(oid)):
+                post(gg, oid, full, HX_SHARED)
+    pool = None
+    if jobs > 1 and len(groups) > 1:
+        try:
+            import multiprocessing
+            how = os.environ.get("HZ_DIAG_MP_START")
+            pool = (multiprocessing.get_context(how) if how else multiprocessing).Pool(jobs, initializer=hx_setup, initargs=args)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            pool = None
+    rounds, direct, most, cache, wide = 0, 0, 0, collections.OrderedDict(), False
+    try:
+        with open(path, "rb") as f:
+            while inbox:
+                if time.time() > deadline:
+                    return None
+                pending = sum(len(b[0]) for b in inbox.values())
+                most = max(most, pending)
+                if pending <= HX_LOW and not wide:      # few in flight: the main process follows them itself
+                    work = []
+                    for b in inbox.values():
+                        work.extend(zip(b[0], b[1], b[2]) if fixed else ((o, m, 0) for o, m in zip(b[0], b[1])))
+                    inbox.clear()
+                    direct += 1
+                    if not hx_direct(f, work, masks, labs, cache, deadline):
+                        return None
+                    left = {}
+                    for oid, bits, lab in work:     # what is left (once per object): to the workers, when it is spread over the heap
+                        o = left.get(oid)
+                        left[oid] = (bits, lab) if o is None else (o[0] | bits, o[1] if lab == 0 or o[1] == lab else lab if o[1] == 0 else HX_SHARED)
+                    for oid, (bits, lab) in left.items():
+                        for gg in set(st[3][s] for s in hx_where(oid)):
+                            post(gg, oid, bits, lab)
+                    wide = len(inbox) > 1
+                    continue
+                wide = False
+                cur, inbox = inbox, {}
+                jobs_ = ((gg, masks[gg].tobytes(), labs[gg].tobytes() if fixed else b"", b[0].tobytes(), b[1].tobytes(), b[2].tobytes())
+                         for gg, b in sorted(cur.items()))
+                results = pool.imap_unordered(hx_task, jobs_) if pool is not None else map(hx_task, jobs_)
+                for gi, mb, lb, sent, _grew in results:
+                    m = array.array("H")
+                    m.frombytes(mb)
+                    masks[gi] = m
+                    if fixed:
+                        x = array.array("H")
+                        x.frombytes(lb)
+                        labs[gi] = x
+                    for gg, (a, b, c) in sent.items():
+                        box = inbox.get(gg)
+                        if box is None:
+                            box = inbox[gg] = (array.array(idc), array.array("H"), array.array("H"))
+                        box[0].frombytes(a)
+                        box[1].frombytes(b)
+                        box[2].frombytes(c)
+                    if time.time() > deadline:
+                        return None
+                cur = None
+                rounds += 1
+                if note:
+                    note("exact pass: round %d, %s masks in flight" % (rounds, format(sum(len(b[0]) for b in inbox.values()), ",")))
+        jobs_ = ((gg, masks[gg].tobytes(), labs[gg].tobytes() if fixed else b"") for gg in range(len(groups)))
+        parts = list(pool.imap_unordered(hx_sum, jobs_) if pool is not None else map(hx_sum, jobs_))
+    finally:
+        if pool is not None:
+            pool.terminate()
+            pool.join()
+    live_n = live_b = 0
+    per, alive, owned = {}, dict((cid, 0) for cid in cand), {}
+    for _gi, ln, lb, p, al, ow in parts:
+        live_n += ln
+        live_b += lb
+        for b, (n, sz, kinds, ins) in p.items():
+            x = per.setdefault(b, [0, 0, {}, {}])
+            x[0] += n
+            x[1] += sz
+            for k, v in kinds.items():
+                x[2][k] = x[2].get(k, 0) + v
+            for k, v in ins.items():
+                x[3][k] = x[3].get(k, 0) + v
+        for k, v in al.items():
+            alive[k] += v
+        for k, (n, sz) in ow.items():
+            x = owned.setdefault(k, [0, 0])
+            x[0] += n
+            x[1] += sz
+    rows = []
+    for cid, b in cand.items():
+        n, sz, kinds, ins = per.get(b, [0, 0, {}, {}])
+        live = alive[cid]
+        made = sorted(((v, k) for k, v in kinds.items()), reverse=True)[:6]
+        rows.append({"cid": cid, "cls": hm.cname(cid), "n": inst.get(cid, 0), "shallow": inst.get(cid, 0) * est.get(cid, 0), "live": live, "bytes": sz, "objects": n,
+                     "per": int(round(sz / float(live))) if live else 0,
+                     "made": [[HPROF_PRIM.get(-k, "?[]") if k < 0 else hm.cname(k), int(round(v / float(live))) if live else 0] for v, k in made],
+                     "holds": dict((k, v) for k, v in ins.items() if k != cid)})
+    # a class whose live instances are (mostly) kept alive by another one's
+    byc = dict((r["cid"], r) for r in rows)
+    for r in rows:
+        for k, v in r["holds"].items():
+            y = byc.get(k)
+            if y is not None and y["live"] and v >= 0.5 * y["live"] and v / float(y["live"]) > y.get("share", 0):
+                y["in"], y["share"] = r["cls"], round(v / float(y["live"]), 3)
+    for r in rows:
+        r.pop("holds", None)
+        r.pop("cid", None)
+    rows.sort(key=lambda r: -r["bytes"])
+    return {"rows": rows, "live": [live_n, live_b], "rounds": rounds, "direct": direct, "groups": len(groups), "most": most,
+            "secs": round(time.time() - started, 1), "owned": owned}
+
+
+def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=None):
     """The whole look at a plain .hprof file (see above): a dict for the report, None when the file cannot be read this
     way (a .gz, no heap data). seconds: at most that long walking the heap data, and HS_LOOKUP_SECONDS (or seconds, when
-    less) reading objects by id after it."""
+    less) reading objects by id after it. exact: minutes at most for what the most numerous classes keep alive, worked
+    out exactly (--heap-exact; None: estimated); progress: told how that goes."""
     started = time.time()
     top = hs_top(path)
     if top is None or not top["segs"]:
@@ -10547,7 +11794,7 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
         for off, present, _decl in segs:
             A = HsAcc({})
             hs_segment(f, off, present, A)
-            for cid, sup, st, fields in A.classes:
+            for cid, sup, st, fields, _held in A.classes:
                 hm.cdump[cid] = (sup, bytes(t for _n, t in fields))
                 hm.cfld[cid] = tuple(n for n, _t in fields)
                 if st:
@@ -10591,8 +11838,9 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
     for cid in hm.cdump:
         cn = hm.cname(cid)
         if hm.is_sub(cid, "java.lang.Thread") or cn.startswith("com.hazelcast.cp.internal.") and (
-                hm.is_sub(cid, HS_CP_REG) or hm.is_sub(cid, HS_CP_SVC) or hm.is_sub(cid, HS_CP_ATOMIC) or hm.is_sub(cid, HS_CP_SNAP)):
-            focus[cid] = 100000
+                hm.is_sub(cid, HS_CP_REG) or hm.is_sub(cid, HS_CP_SVC) or hm.is_sub(cid, HS_CP_ATOMIC) or hm.is_sub(cid, HS_CP_SNAP)) or cn in HS_SQL_FOCUS or \
+                cn.startswith("com.hazelcast.") and cn.endswith(".QueryClientStateRegistry"):
+            focus[cid] = HS_ALL
         elif not cn.startswith(HS_JDK):
             focus[cid] = few
     if jobs is None:
@@ -10605,10 +11853,13 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
     T = HsAcc({})
     blocks = array.array("Q")
     caps, walked, partial = {}, 0, False
-    offered, rnd = {}, random.Random(len(batches))  # a few of each class from all over the dump: the same ones each run
+    # per class, the dump in parts (a batch at first, neighbours joined as they come): [instances in it, a uniform sample
+    # of them], so that the instances followed come from all over the dump and each stands for the part it is from
+    strata, rnd = {}, random.Random(len(batches))   # the same ones each run
 
     def merge(nbytes, r):
-        inst, oarr, parr, roots, troots, jframes, cap, blk, big, errors, cut, nclass = r
+        inst, oarr, parr, roots, troots, jframes, cap, blk, big, errors, cut, nclass, sd = r
+        seeds.frombytes(sd)
         for k, v in inst.items():
             T.inst[k] = T.inst.get(k, 0) + v
         for src, dst in ((oarr, T.oarr), (parr, T.parr)):
@@ -10624,21 +11875,21 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
             T.roots[k] = T.roots.get(k, 0) + v
         T.troots.extend(troots)
         T.jframes.extend(jframes)
+        got = {}
         for oid, cid, data in cap:
-            lst = caps.setdefault(cid, [])
-            if len(lst) < HS_SAMPLES * 4 or focus.get(cid, 0) >= 100000:
-                lst.append((oid, data))
-            else:
-                k = offered[cid] = offered.get(cid, HS_SAMPLES * 4) + 1
-                j = rnd.randrange(k)
-                if j < HS_SAMPLES * 4:
-                    lst[j] = (oid, data)
+            (caps if focus.get(cid, 0) >= HS_ALL else got).setdefault(cid, []).append((oid, data))
+        for cid, items in got.items():
+            st = strata.setdefault(cid, [])
+            st.append([inst.get(cid, len(items)), items])
+            if len(st) > 2 * HS_SAMPLES:
+                strata[cid] = [hs_join(st[i], st[i + 1], few, rnd) if i + 1 < len(st) else st[i] for i in range(0, len(st), 2)]
         blocks.frombytes(blk)
         T.big.extend(big)
         T.errors.extend(errors)
         T.cut += cut
         T.nclass += nclass
-    args = (path, ids, est, focus, ref, ahdr, False, block)
+    seeds = array.array("Q")                        # --heap-exact: the GC roots and what the classes hold
+    args = (path, ids, est, focus, ref, ahdr, False, block, bool(exact))
     pool = None
     if jobs > 1 and total_data >= (64 << 20):
         try:
@@ -10722,16 +11973,16 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
     sc = {"walk_s": round(walk_s, 1), "jobs": jobs, "segs": len(segs), "data": total_data, "walked": walked, "complete": top["complete"],
           "problem": top["problem"], "cut": T.cut, "bad": len(T.errors), "maxheap": maxheap, "maxsrc": maxsrc, "ref": ref, "hdr": hdr,
           "lo": lo, "hi": hi, "cover": cover, "asc": round(asc, 1) if asc is not None else None, "unknown": unknown,
-          "blocks": nblk, "records": dict(("%02x" % k, v) for k, v in sorted(top["counts"].items())), "samples": HS_SAMPLES}
+          "blocks": nblk, "records": dict(("%02x" % k, v) for k, v in sorted(top["counts"].items())), "samples": HS_SAMPLES, "deep": HS_DEEP_CAP}
     out["scan"] = sc
     out["oomev"] = verdict
     # reading objects by their id
     fd = HsFinder(path, blocks, hm, time.time() + min(seconds, HS_LOOKUP_SECONDS), block)
+    fd.ref = ref
     try:
         for cid, items in caps.items():
-            if focus.get(cid, 0) >= 100000:
-                for oid, data in items:
-                    fd.known[oid] = ("I", cid, data)
+            for oid, data in items:
+                fd.known[oid] = ("I", cid, data)
         soft = (struct.error, IndexError, KeyError, TypeError, ValueError, AttributeError)
         try:
             threads = fd.run(lambda: hs_threads(fd, hm, T.troots, marked))
@@ -10743,14 +11994,14 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
             warn("cannot read the threads of %s: %s" % (path, e))
         if marked:
             try:
-                out["oome"] = fd.run(lambda: hs_oome(fd, hm, marked, T.troots, T.jframes))
+                out["oome"] = fd.run(lambda: hs_oome(fd, hm, marked, T.troots, T.jframes, ref))
             except soft as e:                   # the stack at least: it needs no object
                 warn("cannot read what the failing thread's frames refer to in %s: %s" % (path, e))
                 ser, tser, fids = marked[0]
                 out["oome"] = {"ser": tser, "trace": ser, "th": None, "frames": [hm.frame(fid)[3] for fid in fids[1:301]],
-                               "n": len(fids) - 1, "locals": [], "grow": None, "toid": None}
+                               "n": len(fids) - 1, "locals": [], "grow": None, "ask": None, "query": None, "toid": None}
             out["oome"]["more"] = len(marked) - 1
-        cpc = dict((cid, items) for cid, items in caps.items() if focus.get(cid, 0) >= 100000 and not hm.is_sub(cid, "java.lang.Thread"))
+        cpc = dict((cid, items) for cid, items in caps.items() if not hm.is_sub(cid, "java.lang.Thread"))
         if cpc:
             try:
                 cp = fd.run(lambda: hs_cp(fd, hm, cpc, count_of, est, ref, ahdr))
@@ -10760,9 +12011,56 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
             if cp:
                 cp["complete"] = not fd.timed_out
                 out["cp"] = cp
-        if not fd.timed_out and fd.usable:
             try:
-                own = hs_owners_run(fd, hm, caps, T.inst, est, ref, ahdr, total, objects)
+                nrows = sum(n for cid, n in T.inst.items() if hm.cname(cid) == HS_SQL_ROW)
+                sql = fd.run(lambda: hs_sql(fd, hm, cpc, est, ref, ahdr, top["epoch"], nrows, bool(exact)))
+            except (struct.error, IndexError, KeyError, TypeError, ValueError, AttributeError) as e:
+                sql = None
+                warn("cannot read the SQL cursors in %s: %s" % (path, e))
+            if sql:
+                sql["complete"] = not fd.timed_out
+                out["sql"] = sql
+        if exact and fd.usable and not partial and walked >= total_data:
+            floor = max(2000, objects // 5000)
+            cands = [cid for n, cid in sorted(((n, cid) for cid, n in T.inst.items() if n >= floor and not hm.cname(cid).startswith(HS_JDK)),
+                                              reverse=True)[:HS_OWNERS]]
+            fixed = {}
+            for k, c in enumerate(out["sql"]["_curs"][:HX_SHARED - 1] if out.get("sql") else (), 1):
+                for oid in c["own"]:            # the parts of each SQL cursor: its result producer, its light job
+                    fixed.setdefault(oid, k)
+            if cands or fixed:
+                if progress:
+                    progress("exact pass over %s objects for %d classes%s (about %s of memory; at most %d min)" % (
+                        format(objects, ","), len(cands), " and %d SQL cursors" % len(out["sql"]["_curs"]) if fixed else "",
+                        human_size((4 if fixed else 2) * objects + 64 * len(blocks) // 6), exact))
+                try:
+                    keep = hx_exact(path, hm, blocks, seeds, cands, T.inst, est, ref, ahdr, block, jobs, time.time() + 60 * exact, progress, fixed)
+                except (OSError, struct.error, IndexError, KeyError, TypeError, ValueError, MemoryError) as e:
+                    keep = None
+                    warn("cannot work out exactly what holds the heap in %s: %s" % (path, e))
+                if keep is not None:
+                    owned = keep.pop("owned", {})
+                    if fixed:                   # what each cursor keeps alive, exactly
+                        for k, c in enumerate(out["sql"]["_curs"], 1):
+                            c["bytes"] = owned.get(k, [0, 0])[1]
+                            c["fly"] = 0.0
+                        out["sql"]["exact"] = True
+                        hs_sql_sum(out["sql"])
+                    if keep["rows"]:
+                        out["keep"] = keep
+                elif note:
+                    note("the exact pass over %s did not finish in %d min (--heap-exact-minutes): what the most numerous objects hold is "
+                         "estimated" % (path, exact))
+        elif exact and note:
+            note("no exact pass over %s: %s" % (path, "the heap is not written in address order (ZGC, Shenandoah)" if not fd.usable else
+                                                 "the time limit (--heap-seconds) cut the reading" if partial else "it was not read whole"))
+        if not fd.timed_out and fd.usable and "keep" not in out:
+            try:
+                # what the dump holds of each kind of object, exactly: no estimate of a class's share goes past it
+                kinds = dict((cid, n * est.get(cid, 0)) for cid, n in T.inst.items())
+                kinds.update((acid, v[2]) for acid, v in T.oarr.items())
+                kinds.update((-et, v[2]) for et, v in T.parr.items())
+                own = hs_owners_run(fd, hm, strata, T.inst, est, ref, ahdr, total, objects, kinds)
             except (struct.error, IndexError, KeyError, TypeError, ValueError) as e:
                 own = None
                 warn("cannot work out what holds the heap in %s: %s" % (path, e))
@@ -10773,6 +12071,9 @@ def hprof_scan(path, seconds=120, jobs=None, note=None):
         sc["timed_out"] = fd.timed_out or fd.short
     finally:
         fd.close()
+    if out.get("sql"):                              # what --heap-exact needed of the cursors stays here
+        for k in [k for k in out["sql"] if k.startswith("_")]:
+            del out["sql"][k]
     sc["secs"] = round(time.time() - started, 1)
     return out
 
@@ -10789,10 +12090,33 @@ def hs_oome_text(d):
         return "written by the JVM at an OutOfMemoryError"
     where = next((f for f in o["frames"] if not HS_PLUMB_RE.match(f)), o["frames"][0] if o["frames"] else "")
     m = HS_FRAME_RE.match(where)
-    g = o.get("grow")
-    return "written by the JVM at an OutOfMemoryError: thread %s in %s%s" % (
+    g, a, q = o.get("grow"), o.get("ask"), o.get("query")
+    return "written by the JVM at an OutOfMemoryError: thread %s in %s%s%s" % (
         o["th"] or "#%d" % o["ser"], m.group(1) if m else where or "?",
-        ", growing a %s of %s" % (g["c"], human_size(g["b"])) if g and g.get("b") else "")
+        ", growing a %s of %s%s" % (g["c"], human_size(g["b"]), " to %s %s (estimated)" % ("over" if a["lo"] else "about", human_size(a["b"])) if a else "")
+        if g and g.get("b") else "",
+        "; answering a query on map %s%s" % (q.get("map") or q.get("name"), ", %s rows" % format(q["rows"], ",") if q.get("rows") is not None else "")
+        if q and (q.get("map") or q.get("name")) else "")
+
+
+def sql_text(d):
+    """The SQL cursors that clients keep open on the member (console summary)."""
+    q = d["sql"]
+    st = q["stmts"][0]
+    return "%s open by %d client%s, holding %s rows, %s%s (%.0f%% of the dump); %s" % (
+        format(q["open"], ","), len(q["clients"]), "" if len(q["clients"]) == 1 else "s", format(q["rows"] + (0 if q["exact"] else q["fly"]), ","),
+        "" if q["exact"] else "about ", human_size(q["bytes"]), 100.0 * q["bytes"] / d["bytes"] if d.get("bytes") else 0,
+        "all of one statement" if len(q["stmts"]) == 1 else "%d statements, the largest" % len(q["stmts"])) + \
+        " (%s, %s columns)" % ((st["sql"] or "SQL text not in the dump")[:80], st["cols"] or 0)
+
+
+def keep_text(d):
+    """What the most numerous classes keep alive, worked out exactly (console summary)."""
+    k = d["keep"]
+    top = k["rows"][:3]
+    return "%s; %s of the %s in the dump reachable from the GC roots" % (
+        ", ".join("%s %s (%.0f%%)" % (r["cls"].rsplit(".", 1)[-1], human_size(r["bytes"]), 100.0 * r["bytes"] / d["bytes"] if d.get("bytes") else 0)
+                  for r in top) or "nothing", human_size(k["live"][1]), human_size(d["bytes"]))
 
 
 def hs_cp_text(d):
@@ -10808,9 +12132,9 @@ def hs_cp_text(d):
     return "%s%s" % ("; ".join(parts), " = %.0f%% of the objects in the dump" % (100.0 * cp["bytes"] / d["bytes"]) if d.get("bytes") else "")
 
 
-def hs_owners_run(fd, hm, caps, inst, est, ref, ahdr, total, objects):
+def hs_owners_run(fd, hm, strata, inst, est, ref, ahdr, total, objects, kinds):
     """hs_owners with its lookups: the walks ask for objects level by level."""
-    return fd.run(lambda: hs_owners(fd, hm, caps, inst, est, ref, ahdr, total, objects))
+    return fd.run(lambda: hs_owners(fd, hm, strata, inst, est, ref, ahdr, total, objects, kinds))
 
 
 def name_tokens(name):
@@ -11010,7 +12334,9 @@ def export_dumps(text_files, heap_paths, members, lms, ctx, args, root):
         if deadline_s and deadline_s > 0:
             sc = None
             try:                            # the whole dump by address (a plain .hprof): histogram, stacks, registries
-                sc = hprof_scan(path, deadline_s, getattr(args, "heap_jobs", None), warn)
+                sc = hprof_scan(path, deadline_s, getattr(args, "heap_jobs", None), warn,
+                                max(1, getattr(args, "heap_exact_minutes", 60)) if getattr(args, "heap_exact", False) else None,
+                                None if args.quiet else lambda s: sys.stderr.write("    %s\n" % s))
             except (OSError, EOFError, struct.error, IndexError, KeyError, ValueError, zlib.error, MemoryError) as e:
                 warn("cannot scan the heap dump %s: %s" % (path, e))
             if sc is not None and not args.quiet:
@@ -11137,6 +12463,13 @@ def build_arg_parser():
                          "covers what it read; 0: the time the dump was taken only)")
     ap.add_argument("--heap-jobs", type=int, default=None, metavar="N",
                     help="worker processes that read a heap dump (default: one per CPU, 8 at most; 1: none)")
+    ap.add_argument("--heap-exact", action="store_true",
+                    help="work out exactly what the instances of the most numerous classes keep alive (their retained size, "
+                         "as Eclipse MAT has it), and what each SQL cursor left open keeps alive, over the whole object graph "
+                         "of a plain .hprof, instead of estimating them from a sample: several more readings of the dump, and "
+                         "about 2 bytes of memory per object (4 with SQL cursors)")
+    ap.add_argument("--heap-exact-minutes", type=int, default=60, metavar="N",
+                    help="at most N minutes per dump for --heap-exact (default 60); past it, the estimate")
     ap.add_argument("--open", action="store_true", help="open the report in a browser when done")
     ap.add_argument("-q", "--quiet", action="store_true", help="don't print progress")
     ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -11697,6 +13030,10 @@ def run(args):
                 p("             Hazelcast waits: " + hzw_text(d, ft))
             if d.get("lv"):
                 p("             large values: " + lv_text(d))
+            if d.get("sql"):
+                p("             SQL cursors left open: " + sql_text(d))
+            if d.get("keep"):
+                p("             kept alive (exact): " + keep_text(d))
     p("\nWrote %s (%s; read %s in %.1f s, total %.1f s)" % (report, human_size(size), human_size(total), parsed_s, took))
     if size > 150 * 1024 * 1024:
         p("This report is big and may be slow to open: --points 2000, --from/--to or --member make it smaller.")
@@ -11971,6 +13308,10 @@ table.stack .objs { flex: 1 1 240px; min-width: 0; }
 .obj { display: inline-block; background: var(--chip); border-radius: 6px; padding: 2px 8px; margin: 0 6px 4px 0; font-size: 12px; overflow-wrap: anywhere; }
 .obj b { font-weight: 600; }
 .obj.big { box-shadow: inset 0 0 0 1px var(--stuck); }
+.obj small.at { color: var(--muted); font-size: 11px; margin-left: 6px; white-space: nowrap; }
+.hb-t i.unc { opacity: .3; }
+dl.kv dd.mono { font-family: var(--mono); font-size: 12px; }
+td.mono { font-family: var(--mono); font-size: 12px; }
 @media (max-width: 700px) {
   .hb { grid-template-columns: minmax(0, 1fr) auto; }
   .hb-l { grid-column: 1 / -1; margin-top: 4px; }
@@ -12442,7 +13783,27 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         full GC). The dump's page shows that thread's stack from the allocation that failed down to its start, and what
         each frame works on, read from the dump: the array being copied into a larger one, the buffer and how far it was
         written, the object being serialized with the sizes of its collections (each object once, at the method that
-        runs on it). The heap not being full then means one large request: what was left in one piece was too small.</li>
+        runs on it, with the frames the JVM lists it under: its "Java frame" GC roots). The heap not being full then
+        means one large request: what was left in one piece was too small. The dump does not record the size asked for:
+        when the array was being grown, it is worked out from the growth rule of the method that grows it
+        (<code>ByteArrayObjectDataOutput.ensureAvailable</code> and <code>ByteArrayOutputStream</code> double the buffer,
+        <code>ArrayList</code> grows by half, <code>StringBuilder</code> doubles and adds 2) and shown as an estimate.
+        When a frame works on a query (a <code>QueryOperation</code>), its map, predicate (as SQL would put it), iteration
+        type, projection, aggregator and partitions are read from its <code>Query</code>, and from its
+        <code>QueryResult</code> the rows, the result size limit and the serialized size of the rows, estimated from 32
+        of them spread over the result.</li>
+      <li><b>SQL cursors left open in a heap dump</b>: a client that runs a query gets its first page of rows, and the member
+        keeps the query open (a cursor) until the client has fetched every row or closes it: the result's buffer (up to
+        4,096 rows) stays on the member and, once it is full, the query's light job waits with the rows it has in flight.
+        A client that does not read its results to the end, nor closes them, piles them up until it disconnects. The
+        member's registry of client cursors (<code>QueryClientStateRegistry</code>) is read: each cursor's client (its
+        UUID; its name, type, version, address and labels from its <code>ClientEndpointImpl</code>), whether it is closed,
+        its result's columns, the rows in its buffer (the queue's own counters), when its job started, and its statement
+        (the SQL text its light job carries, <code>__sql.queryText</code>, else the cached plan's). By statement and by
+        client, with what they hold: the rows times the size of a row (some rows followed reference by reference), plus
+        the dump's other <code>JetSqlRow</code>s, in flight in the jobs, shared out evenly; with
+        <code>--heap-exact</code>, exactly what only each cursor's result and its light job keep alive. A hundred open
+        cursors, or a tenth of the dump, is red: on the Overview, in <i>What happened</i> and on the Dumps tab.</li>
       <li><b>CP Subsystem objects in a heap dump</b>: every registry of semaphores, FencedLocks and CountDownLatches
         (<code>ResourceRegistry</code>) is read: its CP group, the objects alive (<code>resources</code>) and the names of
         destroyed ones it keeps (<code>destroyed</code>), counted by the JVM's own counters in each collection
@@ -12453,9 +13814,24 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         the object with its own maps and arrays; what several entries share is left out, and a name that a registry
         shares with its copy counts once), times its counts. A quarter of the dump or more held by the registries, or a
         million destroyed names, is red. <b>What the most numerous objects hold</b> does the same for the classes with
-        the most instances that are not the JDK's: 24 instances of each, followed the same way, so that the byte[],
-        String and map nodes at the top of a class histogram get an owner; a class whose instances mostly sit inside
-        another one's (a map inside the object that owns it) is marked so.</li>
+        the most instances that are not the JDK's, so that the byte[], String and map nodes at the top of a class
+        histogram get an owner. The instance counts are the dump's own; what the instances hold is an estimate: while it
+        reads the dump, the walk keeps a few instances of each class picked at random from each part of it (reservoir
+        sampling), and 24 of them (48 when each reaches few objects) are followed, each standing for the instances of its
+        part of the dump (stratified sampling: no part of the dump weighs more than its instances). The page gives a
+        95% range (two standard errors, parts taken together where one has a single instance followed), and no kind of
+        object (a class, <code>byte[]</code>, <code>Object[]</code>...) counts for more than the dump holds of it. A class
+        whose instances mostly sit inside another one's (a map inside the object that owns it) is marked so; such rows
+        overlap and do not add up to the dump. With <code>--heap-exact</code> they are worked out exactly instead: what all
+        the instances of each class keep alive (the objects the GC roots reach only through them: their retained size,
+        as Eclipse MAT has it for a set of objects), over every reference in the dump. Each object gets one bit per class
+        and one for being reachable at all; the GC roots (and what every class holds: its static fields, its class
+        loader) set them along the references, a class's bit never passing through its own instances, and what is
+        reachable with that bit unset is what the class keeps alive. Workers take the dump in parts of 16 MB, round after
+        round, passing the bits along the references inside a part and sending the rest on; when few are left in flight
+        (a chain that hops across the heap), the main process follows them itself. It costs several more readings of the
+        dump and about 2 bytes of memory per object, and stops after <code>--heap-exact-minutes</code> (60 by default),
+        leaving the estimate. The card then also says how much of the dump is garbage (unreachable).</li>
       <li><b>Large values</b> (heap dumps): every <code>byte[]</code> of 64 KB or more, grouped by length; copies are told
         apart by their content at their start, middle and end (4 KB each; a checksum of all of it in a <code>.gz</code>
         dump). What holds each one: a client message's frame (<code>ClientMessage$Frame.content</code>), a member
@@ -14521,8 +15897,9 @@ function buildOverview(sec) {
       const k = linkKpi(kpi(kp, "Thread and heap dumps", fmtInt(dv.length), fmtInt(nt.length) + " thread dump" + (nt.length === 1 ? "" : "s") + ", " + fmtInt(nh) + " heap dump" + (nh === 1 ? "" : "s") +
         (dl.length ? " · DEADLOCK in " + dl.map(d => dumpWho(d)).join(", ") : bl ? " · " + fmtInt(bl) + " blocked thread" + (bl === 1 ? "" : "s") : "") +
         (dv.some(heapOome) ? " · a heap dump WRITTEN AT AN OutOfMemoryError" + (dv.find(heapOome).oome ? " (thread " + oomeThread(dv.find(heapOome).oome) + ")" : "") : "") +
-        (dv.some(cpHeapAlert) ? " · CP objects: " + pctOf(dv.find(cpHeapAlert).cp.bytes, dv.find(cpHeapAlert).bytes) + " of a heap dump" : "")), "dumps", "Open the Dumps tab");
-      if (dl.length || dv.some(heapOome) || dv.some(cpHeapAlert)) { k.classList.add("alert"); k.querySelector(".kpi-value").classList.add("bad"); }
+        (dv.some(cpHeapAlert) ? " · CP objects: " + pctOf(dv.find(cpHeapAlert).cp.bytes, dv.find(cpHeapAlert).bytes) + " of a heap dump" : "") +
+        (dv.some(sqlAlert) ? " · SQL CURSORS LEFT OPEN: " + sqlText(dv.find(sqlAlert)) : "")), "dumps", "Open the Dumps tab");
+      if (dl.length || dv.some(heapOome) || dv.some(cpHeapAlert) || dv.some(sqlAlert)) { k.classList.add("alert"); k.querySelector(".kpi-value").classList.add("bad"); }
     }
     const hb = D.hb.filter(h => ss.has(h[1]) && h[0] >= state.x0 && h[0] <= state.x1);
     if (D.hb.length) {
@@ -19124,8 +20501,10 @@ function dumpSummary(d) {
     if (d.error) return fmtBytes(d.size) + " file · " + d.error;
     const hs = hzwStuck(d);
     return (heapOome(d) ? "WRITTEN AT AN OutOfMemoryError" + (d.oome ? ": thread " + oomeThread(d.oome) + " in " + oomeWhere(d.oome) +
-        (d.oome.grow && d.oome.grow.b ? ", growing a " + d.oome.grow.c + " of " + fmtBytes(d.oome.grow.b) : "") : "") + " · " : "") +
+        (d.oome.grow && d.oome.grow.b ? ", growing a " + d.oome.grow.c + " of " + fmtBytes(d.oome.grow.b) + (d.oome.ask ? " to " + (d.oome.ask.lo ? "over " : "about ") + fmtBytes(d.oome.ask.b) + " (estimated)" : "") : "") +
+        (d.oome.query && (d.oome.query.map || d.oome.query.name) ? ", answering a query on map " + (d.oome.query.map || d.oome.query.name) : "") : "") + " · " : "") +
       (cpHeapAlert(d) ? cpHeapText(d) + " · " : "") +
+      (sqlAlert(d) ? "SQL CURSORS LEFT OPEN: " + sqlText(d) + " · " : "") +
       (d.scan && !d.scan.complete ? "THE FILE IS CUT SHORT · " : "") +
       (hs ? fmtInt(hs) + " thread" + (hs === 1 ? "" : "s") + " NEVER WOKEN from a Hazelcast call (the future holds its result) · " : "") +
       (lvAlert(d) ? "LARGE VALUES: " + lvText(d) + " · " : "") +
@@ -19152,7 +20531,7 @@ const hzwSince = d => d.hzw ? Math.min(...d.hzw.rows.filter(r => r.since != null
 const hzwPools = pools => pools.map(p => p[0] + " " + fmtInt(p[1]) + " of " + fmtInt(p[2])).join(", ");
 const lvAlert = d => d.k === "heap" && d.lv && d.lv.alert ? 1 : 0;
 const dumpAlert = d => (d.k === "thread" && (d.deadlock.length > 0 || (d.states.BLOCKED || 0) > 0)) || hzwStuck(d) > 0 || hzwStill(d) > 0 || lvAlert(d) > 0 ||
-  heapOome(d) || cpHeapAlert(d) || (d.k === "heap" && !!d.scan && !d.scan.complete);
+  heapOome(d) || cpHeapAlert(d) || sqlAlert(d) || (d.k === "heap" && !!d.scan && !d.scan.complete);
 // open a dump on the Dumps tab
 function openDump(i) { state.dumpSel = i; state.dumpGroup = null; state.hzwSel = null; state.lvQ = null; state.lvG = null; state.cpReg = null; state.oomeAll = false; setTab("dumps"); }
 function buildDumps(sec) {
@@ -19199,6 +20578,11 @@ function buildDumps(sec) {
       const kc = kpi(kp, "CP objects in a heap dump", pctOf(w.cp.bytes, w.bytes), "of the dump" + (k0 ? ": " + fmtInt(k0.des_all) + " names of destroyed " + cpWord(k0, 2) + ", " +
         fmtInt(k0.inst || k0.res_all) + " alive or copied, in " + fmtInt(k0.regs) + " registr" + (k0.regs === 1 ? "y" : "ies") : ""));
       if (cpHeapAlert(w)) { kc.classList.add("alert"); kc.querySelector(".kpi-value").classList.add("bad"); }
+    }
+    if (hd.some(x => x.d.sql)) {
+      const w = hd.filter(x => x.d.sql).sort((a, b) => b.d.sql.bytes - a.d.sql.bytes)[0].d;
+      const ks = kpi(kp, "SQL cursors left open", fmtInt(w.sql.open), sqlText(w).replace(/^[\d,]+ SQL cursors? left open /, "") + " · heap dump at " + shortTime(w.t) + " (" + dumpWho(w) + ")");
+      if (sqlAlert(w)) { ks.classList.add("alert"); ks.querySelector(".kpi-value").classList.add("bad"); }
     }
     if (rows.some(x => x.d.hzw)) {
       const hs = rows.filter(x => hzwStuck(x.d)), st = rows.filter(x => hzwStill(x.d));
@@ -19358,6 +20742,11 @@ const oomeThread = o => o.th || "#" + o.ser;
 const cpHeapShare = d => d.cp && d.bytes ? d.cp.bytes / d.bytes : 0;
 const cpHeapTop = d => d.cp && d.cp.kinds.length ? d.cp.kinds[0] : null;
 const cpHeapAlert = d => d.k === "heap" && !!d.cp && (cpHeapShare(d) >= 0.25 || d.cp.kinds.some(k => k.des_live >= CPK_THR[1]));
+// SQL cursors that clients keep open on a member: red from 100 open ones, or a tenth of the dump
+const sqlAlert = d => d.k === "heap" && !!d.sql && (d.sql.open >= 100 || (d.bytes > 0 && d.sql.bytes >= 0.1 * d.bytes));
+const sqlText = d => fmtInt(d.sql.open) + " SQL cursor" + (d.sql.open === 1 ? "" : "s") + " left open by " + fmtInt(d.sql.clients.length) + " client" + (d.sql.clients.length === 1 ? "" : "s") +
+  " hold " + (d.sql.exact ? "" : "about ") + fmtBytes(d.sql.bytes) + (d.bytes ? " (" + pctOf(d.sql.bytes, d.bytes) + " of the dump)" : "") +
+  (d.sql.stmts.length === 1 ? ", all of one statement (" + fmtInt(d.sql.stmts[0].cols || 0) + " columns)" : ", " + fmtInt(d.sql.stmts.length) + " statements");
 const cpWord = (k, n) => k.word + (n === 1 ? "" : k.word === "CountDownLatch" ? "es" : "s");
 const cpRegs = k => fmtInt(k.regs) + " registr" + (k.regs === 1 ? "y" : "ies") + (k.copies ? " (" + fmtInt(k.live) + " in use, " + fmtInt(k.copies) + " cop" + (k.copies === 1 ? "y" : "ies") + " in Raft snapshots)" : "");
 const pctOf = (v, tot) => { const x = tot ? 100 * v / tot : null; return x == null ? "" : (x >= 10 ? Math.round(x) : x >= 0.1 ? x.toFixed(1) : "<0.1") + "%"; };
@@ -19397,12 +20786,19 @@ function oomeCard(host, d, rerender) {
   el("span", "note", cap, "thread " + oomeThread(o) + " · " + fmtInt(o.n) + " frames" + (o.more ? " · " + fmtInt(o.more) + " more thread" + (o.more === 1 ? " carries" : "s carry") + " the mark" : ""));
   const path = oomePath(o, 5), cpSnap = o.frames.some(f => /\.cp\.internal\./.test(f) && /[Ss]napshot/.test(f));
   const pc = sc && sc.maxheap ? 100 * d.bytes / sc.maxheap : null;
+  const a = o.ask, q = o.query, unit = o.grow && o.grow.c === "byte[]" ? "bytes" : "elements";
   el("p", "lead", c, "Thread " + oomeThread(o) + " asked for memory that the heap could not give, and the JVM wrote this dump. " +
     (o.grow && o.frames[0] ? "It was copying a " + o.grow.c + " of " + fmtBytes(o.grow.b || 0) + " into a larger one (" + frameParts(o.frames[0])[0] + "): a buffer being grown, which needs the old array and the new one at the same time. " : "") +
+    (q && (q.map || q.name) ? "It was answering a query on map " + (q.map || q.name) + (q.rows != null ? ", " + fmtInt(q.rows) + " rows in its result" + (q.size ? ", about " + fmtBytes(q.size) + " serialized (estimated)" : "") : "") + ". " : "") +
     (path.length ? "It was in " + path.join(" ← ") + ". " : "") +
     (cpSnap ? "That is a CP member serializing a Raft snapshot, to write it to disk or to send it to a follower: a snapshot holds every object of the CP group and the name of every destroyed one, in one buffer that grows by doubling. " : "") +
     (pc != null && pc < 90 && sc.complete ? "The objects in the dump fill " + Math.round(pc) + "% of the max heap: the heap was not full, the request was larger than what was left in one piece." : ""));
+  if (a) el("p", "lead", c, "It asked for a " + o.grow.c + " of " + (a.lo ? "a little more than " : "about ") + fmtBytes(a.b) + " (" + fmtInt(a.n) + " " + unit +
+    "). That is an estimate: the dump does not record the size asked for, and " + a.at + " " + a.how + ". " +
+    (a.used != null ? "The " + shortCls(a.owner) + " held " + fmtInt(a.used) + " " + unit + " in it (" + a.field + "): " + fmtInt(a.left) + " were free, and the next " + (unit === "bytes" ? "write" : "element") + " needed more." : ""));
+  if (q) oomeQuery(c, q);
   const locs = new Map(o.locals), key = o.frames.findIndex(f => !PLUMB_RE.test(f)), hasLoc = o.locals.length > 0;
+  if (q) el("h4", "subhead", c, "The stack");
   const wrap = el("div", "table-wrap", c), t = el("table", "stack", wrap), hr = el("tr", null, el("thead", null, t));
   ["#", "Frame, from where the memory was asked for down to the thread's start" + (hasLoc ? ", and what it works on" : "")].forEach((h, i) => el("th", i === 0 ? "num" : null, hr, h));
   const tb = el("tbody", null, t), lim = state.oomeAll ? o.frames.length : Math.min(o.frames.length, 24);
@@ -19416,11 +20812,14 @@ function oomeCard(host, d, rerender) {
     if (!hasLoc) continue;
     const td2 = el("div", "objs", row);
     for (const b of locs.get(k) || []) {
-      if (!b.t && shortCls(b.c) === x[0].split(".")[0]) continue;      // the frame's own object with nothing to say
+      if (!b.t && shortCls(b.c) === x[0].split(".")[0] && (b.at || [k]).includes(k)) continue;      // the frame's own object, listed there, with nothing to say
       const sp = el("span", "obj" + (b.b >= 16 * 1048576 ? " big" : ""), td2);
       el("b", null, sp, shortCls(b.c));
       if (b.t) sp.appendChild(document.createTextNode(" " + b.t + (b.b && /\[\]$/.test(b.c) ? " (" + fmtBytes(b.b) + ")" : "")));
-      sp.title = b.c + " @ " + b.id + " · in Eclipse MAT: SELECT * FROM OBJECTS " + b.id;
+      const at = (b.at || []).map(j => "#" + (j + 1));
+      if (at.length) el("small", "at", sp, "JVM " + at.join(", "));
+      sp.title = b.c + " @ " + b.id + (at.length ? " · the JVM lists it under frame " + at.join(", ") + (at.length > 1 || b.at[0] !== k ? " (shown at #" + (k + 1) + ", the method that runs on it)" : "") : "") +
+        " · in Eclipse MAT: SELECT * FROM OBJECTS " + b.id;
     }
   }
   if (o.frames.length > 24) {
@@ -19429,10 +20828,85 @@ function oomeCard(host, d, rerender) {
     more.addEventListener("click", () => { state.oomeAll = !state.oomeAll; rerender(); });
   }
   el("p", "hint", c, "The JVM adds a frame, OutOfMemoryError.<init>, on top of the stack of the thread that failed, in a dump it writes at an OutOfMemoryError: the frames below it are that thread's stack at that moment. " +
-    (hasLoc ? "Each object a frame refers to is shown once, at the method that runs on it (hover one for its class and address); a red outline: an array of 16 MB or more, or an object that holds one." :
+    (hasLoc ? "Each object a frame refers to is shown once, at the method that runs on it (hover one for its class and address); a red outline: an array of 16 MB or more, or an object that holds one. " +
+      "JVM #: the frame the JVM lists the object under in the dump (a GC root of kind Java frame: a local variable or an operand of that frame), which can be another frame than the one it is shown at; a frame's own object is often not listed once the method no longer needs it." :
       d.scan ? "What each frame works on is not in this file: the JVM writes its threads and what their frames refer to after the objects" + (d.scan.complete ? "." : ", and the file is cut short.") :
         "What each frame works on is read from a plain .hprof file (not a .gz).") +
     " A grey frame is the JDK's or Hazelcast's serialization plumbing.");
+}
+// the query the failing thread was answering (a QueryOperation, or a Query, among what its frames work on)
+const ITER_WORDS = { KEY: "keys only", VALUE: "values only", ENTRY: "keys and values" };
+function oomeQuery(c, q) {
+  el("h4", "subhead", c, "The query it was answering");
+  const dl = el("dl", "kv", c);
+  const kv = (k, v, mono, tip) => { if (v === "" || v == null) return; el("dt", null, dl, k); const dd = el("dd", mono ? "mono" : null, dl, v); if (tip) dd.title = tip; };
+  kv("Map", (q.map || q.name || "?") + (q.op ? " · " + shortCls(q.op) + " @ " + q.opid : ""), false, q.op ? q.op + " @ " + q.opid + " · in Eclipse MAT: SELECT * FROM OBJECTS " + q.opid : null);
+  kv("Predicate", q.pred, true, q.ptype ? q.ptype + (q.qid ? " · the Query @ " + q.qid : "") : null);
+  kv("Iteration type", q.it ? q.it + (ITER_WORDS[q.it] ? " (" + ITER_WORDS[q.it] + ")" : "") : "");
+  if (q.qid) {
+    kv("Projection", q.proj || "none: whole entries");
+    kv("Aggregator", q.agg || "none");
+  }
+  kv("Partitions", q.parts ? (q.parts[0] === q.parts[1] ? "all " + fmtInt(q.parts[1]) : fmtInt(q.parts[0]) + " of " + fmtInt(q.parts[1])) : "");
+  kv("Result", q.rows != null ? fmtInt(q.rows) + " row" + (q.rows === 1 ? "" : "s") + " in its QueryResult @ " + q.rid : "", false, q.rid ? "in Eclipse MAT: SELECT * FROM OBJECTS " + q.rid : null);
+  kv("Result size limit", q.limit === "none" ? "none: the member's hazelcast.query.result.size.limit is off (the default), so one query can return a whole map" : q.limit != null ? fmtInt(q.limit) + " rows" : "");
+  kv("Serialized", q.size ? "about " + fmtBytes(q.size) + ": " + fmtInt(q.rows) + " rows × about " + fmtBytes(q.rowb) + " each (keys and values as stored, estimated from " + q.rowk + " rows spread over the result)" : "");
+}
+// the SQL cursors that clients keep open on the member: by statement, by client, what they hold
+function sqlHeapCard(host, d, rerender) {
+  const q = d.sql, al = sqlAlert(d), c = el("section", "card" + (al ? " alert" : ""), host), cap = el("div", "cap", c);
+  c.id = "heap-sql";
+  el("h3", null, cap, "SQL cursors that clients keep open");
+  el("span", "note", cap, fmtInt(q.n) + " cursor" + (q.n === 1 ? "" : "s") + " · " + fmtInt(q.clients.length) + " client" + (q.clients.length === 1 ? "" : "s") + " · " +
+    fmtInt(q.stmts.length) + " statement" + (q.stmts.length === 1 ? "" : "s") + " · sizes " + (q.exact ? "exact (--heap-exact)" : "estimated"));
+  const age = t => q.epoch && t ? dur(Math.max(0, q.epoch - t) / 1000) : null, closed = q.n - q.open;
+  el("p", "lead", c, "A client that runs a query gets the first page of its rows; the member keeps the query open until the client has fetched every row or closes it. " +
+    "Meanwhile the result's buffer (up to 4,096 rows) stays on the member, and once it is full the query's light job waits, holding the rows it has in flight. " +
+    fmtInt(q.open) + " cursor" + (q.open === 1 ? " is" : "s are") + " open here" + (closed ? " (and " + fmtInt(closed) + " closed, waiting to be cleaned up)" : "") +
+    ", holding " + fmtInt(q.rows) + " rows in their buffers" + (!q.exact && q.fly ? " and about " + fmtInt(q.fly) + " more in flight in their jobs" : "") + ": " +
+    (q.exact ? "" : "about ") + fmtBytes(q.bytes) + (d.bytes ? ", " + pctOf(q.bytes, d.bytes) + " of the objects in the dump" : "") + ". " +
+    (q.first && q.epoch ? "The oldest was opened " + age(q.first) + " before the dump, the newest " + age(q.last) + " before it. " : "") +
+    "They stay until their client fetches the rest, closes them, or disconnects: a client that keeps running queries without reading them to the end piles them up, and the heap grows with them. " +
+    "The applications must close the results they do not read to the end (Java: try-with-resources on SqlResult; Python: with client.sql.execute(...).result() as result, or result.close()).");
+  const kp = el("div", "kpis", c);
+  const k1 = kpi(kp, "Open cursors", fmtInt(q.open), (closed ? fmtInt(closed) + " closed, not cleaned up yet · " : "") + "in " + fmtInt(q.regs) + " registr" + (q.regs === 1 ? "y" : "ies"));
+  if (q.open >= 100) { k1.classList.add("alert"); k1.querySelector(".kpi-value").classList.add("bad"); }
+  kpi(kp, "Rows they hold", fmtInt(q.rows + (q.exact ? 0 : q.fly)), fmtInt(q.rows) + " in their result buffers" + (!q.exact && q.fly ? ", about " + fmtInt(q.fly) + " in flight in their jobs" : "") +
+    (q.all_rows != null ? " · " + fmtInt(q.all_rows) + " SQL rows (JetSqlRow) in the dump" : ""));
+  const k3 = kpi(kp, "Memory", fmtBytes(q.bytes), (d.bytes ? pctOf(q.bytes, d.bytes) + " of the dump · " : "") + (q.exact ? "exact: what only the cursors and their jobs keep alive" :
+    "estimated: rows × " + fmtBytes(q.row_b) + " a row (from " + fmtInt(q.sampled) + " rows)"));
+  if (d.bytes && q.bytes >= 0.1 * d.bytes) { k3.classList.add("alert"); k3.querySelector(".kpi-value").classList.add("bad"); }
+  kpi(kp, "Clients", fmtInt(q.clients.length), q.clients.filter(x => x.gone).length ? fmtInt(q.clients.filter(x => x.gone).length) + " no longer connected" : "all connected to this member");
+  el("h4", "subhead", c, "By statement");
+  const stmtName = st => st.sql || "(SQL text not in the dump) " + fmtInt(st.cols || 0) + " columns";
+  sortableTable(el("div", "table-wrap", c), [
+    { key: "q", label: "Statement", val: stmtName, cls: "wrapcell mono", title: st => st.sql || "" },
+    { key: "c", label: "Columns", val: st => st.cols || 0, fmt: st => fmtInt(st.cols || 0) + (st.names.length ? ": " + st.names.slice(0, 12).join(", ") + (st.cols > 12 ? ", ..." : "") : ""),
+      cls: "wrapcell", title: st => st.names.map((n, i) => n + " " + (st.types[i] || "")).join(", ") + (st.cols > st.names.length ? ", ..." : "") },
+    { key: "n", label: "Cursors", num: true, val: st => st.n, fmt: st => fmtInt(st.n) + (st.n > st.open ? " (" + fmtInt(st.n - st.open) + " closed)" : "") },
+    { key: "u", label: "Clients", num: true, val: st => st.clients, fmt: st => fmtInt(st.clients) },
+    { key: "r", label: "Rows held", num: true, val: st => st.rows, fmt: st => fmtInt(st.rows) + (!q.exact && st.fly ? " + ~" + fmtInt(st.fly) : ""), title: () => q.exact ? "in their result buffers" : "in their result buffers + in flight in their jobs (shared out evenly)" },
+    { key: "b", label: "Memory", num: true, val: st => st.bytes, fmt: st => (q.exact ? "" : "≈ ") + fmtBytes(st.bytes), title: st => q.exact ? "exact" : fmtBytes(st.row_b) + " a row, from " + fmtInt(st.sampled) + " of its rows" },
+    { key: "s", label: "Of the dump", num: true, val: st => st.bytes, fmt: st => pctOf(st.bytes, d.bytes) }
+  ], q.stmts, state.sqlStmtSort || (state.sqlStmtSort = { key: "b", dir: -1 }), rerender, null, "");
+  el("h4", "subhead", c, "By client");
+  sortableTable(el("div", "table-wrap", c), [
+    { key: "c", label: "Client", val: x => x.name || x.uuid, cls: "wrapcell", title: x => x.uuid },
+    { key: "u", label: "UUID", val: x => x.uuid, cls: "wrapcell mono" },
+    { key: "t", label: "Type", val: x => [x.type, x.ver].filter(Boolean).join(" ") + (x.gone ? " · not connected" : ""), cls: "wrapcell",
+      title: x => (x.addr ? "from " + x.addr : "") + (x.labels.length ? " · labels " + x.labels.join(", ") : "") + (x.since && q.epoch ? " · connected " + age(x.since) + " before the dump" : "") },
+    { key: "n", label: "Cursors", num: true, val: x => x.n, fmt: x => fmtInt(x.n) + (x.n > x.open ? " (" + fmtInt(x.n - x.open) + " closed)" : "") },
+    { key: "r", label: "Rows held", num: true, val: x => x.rows, fmt: x => fmtInt(x.rows) + (!q.exact && x.fly ? " + ~" + fmtInt(x.fly) : "") },
+    { key: "b", label: "Memory", num: true, val: x => x.bytes, fmt: x => (q.exact ? "" : "≈ ") + fmtBytes(x.bytes) },
+    { key: "s", label: "Of the dump", num: true, val: x => x.bytes, fmt: x => pctOf(x.bytes, d.bytes) },
+    { key: "o", label: "Opened", num: true, val: x => x.first || 0, fmt: x => x.first && q.epoch ? (x.first === x.last ? age(x.first) + " before" : "from " + age(x.first) + " to " + age(x.last) + " before") : "–",
+      title: () => "when the cursors' jobs started, before the dump was taken" },
+    { key: "a", label: "Address", val: x => x.addr || "", cls: "wrapcell mono" }
+  ], q.clients, state.sqlCliSort || (state.sqlCliSort = { key: "b", dir: -1 }), rerender, null, "");
+  el("p", "hint", c, "Read from the member's registry of client cursors (QueryClientStateRegistry): each cursor's client, its result's columns and the rows its buffer holds (the queue's own counters, exact). " +
+    "The statement is the SQL text its light job carries, else the cached plan's. " + (q.exact ? "Memory is exact: what only the cursor's result and its light job keep alive (--heap-exact). " :
+    "Memory is estimated: the rows held times the size of a row, from " + fmtInt(q.sampled) + " rows followed reference by reference; the rows in flight are the dump's JetSqlRows that are not in a buffer, shared out evenly over the cursors with a job. --heap-exact measures what each cursor keeps alive. ") +
+    "In Eclipse MAT (OQL): SELECT * FROM com.hazelcast.sql.impl.state.QueryClientState");
 }
 // the CP Subsystem's registries: what is alive, the destroyed names kept, the copies that Raft snapshots hold, what they take
 function cpHeapCard(host, d, rerender) {
@@ -19523,36 +20997,92 @@ function cpHeapCard(host, d, rerender) {
     (cpd.complete === false ? "The time for reading objects ran out: some registries are missing details. " : "") +
     "The CP Subsystem tab charts these counts over time when the diagnostics have them (cp.semaphore.summary.live.count and destroyed.count).");
 }
-// what the instances of the most numerous classes hold, from a sample of each
+// what the instances of the most numerous classes hold, estimated from a sample of each
+const ownRange = r => fmtBytes(r.lo) === fmtBytes(r.hi) ? fmtBytes(r.lo) + " (no spread)" : fmtBytes(r.lo) + " – " + fmtBytes(r.hi);
+const ownTotal = r => (r.cut ? "≤ " : "≈ ") + fmtBytes(r.bytes);
 function ownCard(host, d, rerender) {
   const rows = d.own, c = el("section", "card", host), cap = el("div", "cap", c);
   c.id = "heap-own";
-  el("h3", null, cap, "What the most numerous objects hold");
-  el("span", "note", cap, "a sample of up to " + d.scan.samples + " instances of each class, followed reference by reference · estimates");
+  el("h3", null, cap, "What the most numerous objects hold: estimates");
+  el("span", "note", cap, "instances counted exactly · what they hold estimated from up to " + 2 * d.scan.samples + " of each class, picked all over the dump · 95% ranges");
   el("p", "lead", c, "A class histogram counts every object on its own, so byte[], String and map nodes come first whoever they belong to. " +
-    "Here, for the classes with the most instances that are not the JDK's: what one instance reaches by itself (its fields, maps, arrays and strings; not what several of them share, not other instances of its class), times the instances.");
+    "Here, for the classes with the most instances that are not the JDK's: what one instance reaches by itself (its fields, maps, arrays and strings; not what several of them share, not other instances of its class), times the instances. " +
+    "The counts are the dump's own; what an instance holds is read for a few of them only, so a total is an estimate, and it can be far off when a few instances hold much more than the rest: the range says how far. " +
+    "No total passes what the dump holds of each kind of object, but the rows overlap (an object inside another one of the list counts for both), so they do not add up to the dump.");
   const topRows = rows.filter(r => !r.in).slice(0, 10), hb = el("div", "hb", c), C = catColor(0);
   for (const r of topRows) {
     const l = el("div", "hb-l", hb, shortCls(r.cls));
     l.title = r.cls;
-    el("small", null, l, fmtInt(r.n) + " × " + fmtBytes(r.per));
-    const t = el("div", "hb-t", hb), a = el("i", null, t), rest = el("i", "rest", t), f = Math.min(1, d.bytes ? r.bytes / d.bytes : 0);
-    a.style.cssText = "flex:" + f + " 1 0;background:" + C;
-    rest.style.flex = (1 - f) + " 1 0";
-    a.title = shortCls(r.cls) + ": about " + fmtBytes(r.bytes) + ", " + pctOf(r.bytes, d.bytes) + " of the objects in the dump";
-    el("div", "hb-v", hb, (r.capped ? "≥ " : "") + fmtBytes(r.bytes) + " · " + pctOf(r.bytes, d.bytes));
+    el("small", null, l, fmtInt(r.n) + " × ≈ " + fmtBytes(r.per));
+    const t = el("div", "hb-t", hb), a = el("i", null, t), u = el("i", "unc", t), rest = el("i", "rest", t);
+    const f = Math.min(1, d.bytes ? r.bytes / d.bytes : 0), fh = Math.max(f, Math.min(1, d.bytes ? r.hi / d.bytes : 0));
+    a.style.cssText = "flex:" + f + " 1 0;background:" + C + (fh > f + 0.002 ? ";border-radius:0" : "");
+    u.style.cssText = "flex:" + (fh - f) + " 1 0;background:" + C + (fh > f + 0.002 ? "" : ";display:none");
+    rest.style.flex = (1 - fh) + " 1 0";
+    a.title = shortCls(r.cls) + ": " + ownTotal(r) + " (estimated), " + pctOf(r.bytes, d.bytes) + " of the objects in the dump";
+    u.title = "the range goes up to " + fmtBytes(r.hi) + " (" + pctOf(r.hi, d.bytes) + ")";
+    el("div", "hb-v", hb, ownTotal(r) + " · " + pctOf(r.bytes, d.bytes)).title = "95% range " + ownRange(r);
   }
+  const key = el("div", "hb-key", c);
+  [[C, "estimate", 1], [C, "up to the top of its range", 0.3]].forEach(x => { const sp = el("span", null, key), i = el("i", null, sp); i.style.background = x[0]; i.style.opacity = x[2]; sp.appendChild(document.createTextNode(x[1])); });
   el("p", "hint", c, "Bars: the share of the objects in the dump (" + fmtBytes(d.bytes) + "). A class that mostly sits inside another one of the list is in the table only.");
   const wrap = el("div", "table-wrap", c);
   sortableTable(wrap, [
     { key: "c", label: "Class", val: r => r.cls, cls: "wrapcell" },
-    { key: "n", label: "Instances", num: true, val: r => r.n, fmt: r => fmtInt(r.n) },
-    { key: "p", label: "One holds", num: true, val: r => r.per, fmt: r => fmtBytes(r.per), title: r => "its own " + fmtBytes(r.n ? r.shallow / r.n : 0) + " included · from " + r.samples + " instances" },
-    { key: "b", label: "Together", num: true, val: r => r.bytes, fmt: r => (r.capped ? "≥ " : "") + fmtBytes(r.bytes), title: r => r.capped ? "at least: one of the sampled instances reaches more objects than are followed" : "" },
+    { key: "n", label: "Instances", num: true, val: r => r.n, fmt: r => fmtInt(r.n), title: () => "the dump's own count" },
+    { key: "p", label: "One holds (average)", num: true, val: r => r.per, fmt: r => "≈ " + fmtBytes(r.per),
+      title: r => "on average, its own " + fmtBytes(r.n ? r.shallow / r.n : 0) + " included" + (r.typ != null ? " · the median one holds " + fmtBytes(r.typ) : "") + " · from " + r.samples + " instances" },
+    { key: "b", label: "Together", num: true, val: r => r.bytes, fmt: ownTotal,
+      title: r => r.cut ? "at most: what it is made of is held to what the dump holds of each kind" : "estimated" },
+    { key: "r", label: "95% range", num: true, val: r => r.hi, fmt: r => ownRange(r) + (r.capped ? " ?" : ""),
+      title: r => r.capped ? "uncertain: a followed instance reaches more than " + d.scan.deep + " objects, which others may share" : fmtBytes(r.lo) === fmtBytes(r.hi) ? "every followed instance holds the same" : "two standard errors of the estimate" },
     { key: "s", label: "Of the dump", num: true, val: r => r.bytes, fmt: r => pctOf(r.bytes, d.bytes) },
     { key: "m", label: "Made of (per instance)", val: r => r.made.map(m => shortCls(m[0]) + " " + fmtBytes(m[1])).join(", "), cls: "wrapcell" },
-    { key: "i", label: "Mostly inside", val: r => r.in ? shortCls(r.in) : "", title: r => r.in || "", cls: "wrapcell" }
+    { key: "i", label: "Mostly inside", val: r => r.in ? shortCls(r.in) + (r.share ? " (" + Math.round(100 * r.share) + "% of them)" : "") : "", title: r => r.in || "", cls: "wrapcell" }
   ], rows, state.ownSort, rerender, null, "");
+  el("p", "hint", c, "How: the walk keeps a few instances of each class picked at random from every part of the dump; " + d.scan.samples + " of them (" + 2 * d.scan.samples +
+    " when each reaches few objects) are followed reference by reference, each standing for the instances of its part. The range is two standard errors of that estimate (wider than needed when parts are taken together). " +
+    "≤: a kind of object it is made of was held to what the dump holds of it. ?: a followed instance reaches more than " + d.scan.deep + " objects; what it reaches may be shared with instances that were not followed, so the total can be too high. " +
+    "For exact figures (what the instances keep alive, over the whole object graph), run the parser with --heap-exact.");
+}
+// what the instances of the most numerous classes keep alive, worked out exactly over the whole object graph (--heap-exact)
+function keepCard(host, d, rerender) {
+  const k = d.keep, rows = k.rows, c = el("section", "card", host), cap = el("div", "cap", c);
+  c.id = "heap-own";
+  el("h3", null, cap, "What the most numerous objects keep alive: exact");
+  el("span", "note", cap, "over the whole object graph (--heap-exact) · " + fmtInt(k.rounds) + " round" + (k.rounds === 1 ? "" : "s") + " over " + fmtInt(k.groups) + " parts of the dump · " + k.secs + " s");
+  const dead = Math.max(0, d.bytes - k.live[1]);
+  el("p", "lead", c, "For the classes with the most instances that are not the JDK's: what all the instances of each keep alive together, " +
+    "every object that the GC roots reach only through them, so that it would be freed if they were all gone (their retained size, as Eclipse MAT has it for a set of objects). " +
+    "These are exact, worked out over every reference in the dump. An object that something else holds too counts for none of them: instances that share what they hold (two maps over the same values) keep little alive on their own. " +
+    "A row can contain another one (an object kept alive by instances of another class of the list counts for both), so the rows do not add up to the dump. " +
+    "Of the " + fmtBytes(d.bytes) + " in the dump, " + fmtBytes(k.live[1]) + " (" + fmtInt(k.live[0]) + " objects) is reachable from the GC roots" +
+    (dead > 0 ? "; the other " + fmtBytes(dead) + " is garbage that the next collection would free, and counts for no class." : "."));
+  const topRows = rows.slice(0, 10), hb = el("div", "hb", c), C = catColor(0);
+  for (const r of topRows) {
+    const l = el("div", "hb-l", hb, shortCls(r.cls));
+    l.title = r.cls;
+    el("small", null, l, fmtInt(r.live) + " × " + fmtBytes(r.per) + (r.in ? " · " + Math.round(100 * r.share) + "% kept alive by " + shortCls(r.in) : ""));
+    const t = el("div", "hb-t", hb), a = el("i", null, t), rest = el("i", "rest", t), f = Math.min(1, d.bytes ? r.bytes / d.bytes : 0);
+    a.style.cssText = "flex:" + f + " 1 0;background:" + C;
+    rest.style.flex = (1 - f) + " 1 0";
+    a.title = shortCls(r.cls) + " keeps " + fmtBytes(r.bytes) + " alive, " + pctOf(r.bytes, d.bytes) + " of the objects in the dump";
+    el("div", "hb-v", hb, fmtBytes(r.bytes) + " · " + pctOf(r.bytes, d.bytes));
+  }
+  el("p", "hint", c, "Bars: the share of the objects in the dump (" + fmtBytes(d.bytes) + ").");
+  const wrap = el("div", "table-wrap", c);
+  sortableTable(wrap, [
+    { key: "c", label: "Class", val: r => r.cls, cls: "wrapcell" },
+    { key: "n", label: "Instances", num: true, val: r => r.n, fmt: r => fmtInt(r.n), title: r => fmtInt(r.live) + " of them reachable from the GC roots" + (r.n > r.live ? ", " + fmtInt(r.n - r.live) + " garbage" : "") },
+    { key: "b", label: "Keep alive", num: true, val: r => r.bytes, fmt: r => fmtBytes(r.bytes), title: r => fmtInt(r.bytes) + " bytes in " + fmtInt(r.objects) + " objects, their own " + fmtBytes(r.shallow) + " included" },
+    { key: "p", label: "One keeps (average)", num: true, val: r => r.per, fmt: r => fmtBytes(r.per), title: r => "over its " + fmtInt(r.live) + " live instances" },
+    { key: "s", label: "Of the dump", num: true, val: r => r.bytes, fmt: r => pctOf(r.bytes, d.bytes) },
+    { key: "m", label: "Made of (per instance)", val: r => r.made.map(m => shortCls(m[0]) + " " + fmtBytes(m[1])).join(", "), cls: "wrapcell" },
+    { key: "i", label: "Mostly kept alive by", val: r => r.in ? shortCls(r.in) + " (" + Math.round(100 * r.share) + "% of them)" : "", title: r => r.in || "", cls: "wrapcell" }
+  ], rows, state.ownSort, rerender, null, "");
+  el("p", "hint", c, "How: every object gets one bit per class of the list, set when the GC roots (and what every class holds: its static fields, its class loader) reach it without going through an instance of that class; " +
+    "what stays unset is kept alive by that class. Sizes as Eclipse MAT estimates them. To check one in Eclipse MAT: Histogram, the class, Calculate Precise Retained Size " +
+    "(MAT can differ a little where it takes other GC roots, such as classes no loader holds).");
 }
 // where the heap is in the file: bytes of objects per stretch of addresses, up to the max heap
 function heapFileCard(host, d) {
@@ -19601,9 +21131,11 @@ function heapDumpDetail(host, d, rerender) {
   heapFacts(host, d);
   if (d.oome) oomeCard(host, d, rerender);
   if (d.cp) cpHeapCard(host, d, rerender);
+  if (d.sql) sqlHeapCard(host, d, rerender);
   if (d.hzw) hzwHeapCard(host, d, rerender);
   if (d.lv) lvHeapCard(host, d, rerender);
-  if (d.own && d.own.length) ownCard(host, d, rerender);
+  if (d.keep && d.keep.rows.length) keepCard(host, d, rerender);
+  else if (d.own && d.own.length) ownCard(host, d, rerender);
   if (d.scan) heapFileCard(host, d);
   if (d.th && d.th.n) { sameStackCard(host, d.th, rerender, "Threads in the heap dump, by stack", "heap-threads"); threadNamesCard(host, d.th, rerender); }
   el("p", "lead", host, "Shallow sizes (an object's own size, not what it keeps alive), estimated for a 64-bit JVM" + (d.compressed ? " with compressed references (the heap sits below 32 GB)" : "") +
