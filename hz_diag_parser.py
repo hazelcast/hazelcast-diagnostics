@@ -220,7 +220,7 @@ import tempfile
 import time
 import zlib
 
-__version__ = "2.25.0"
+__version__ = "2.25.2"
 
 # --------------------------------------------------------------------------- line formats
 # "27-10-2026 15:21:16 1793114476412 Name[..."   (the epoch millis are optional)
@@ -9503,7 +9503,8 @@ HS_CP_SNAP = "com.hazelcast.cp.internal.raftop.snapshot.RestoreSnapshotOp"
 HS_SQL_REG = "com.hazelcast.sql.impl.state.QueryClientStateRegistry"
 HS_SQL_FOCUS = frozenset((HS_SQL_REG, "com.hazelcast.jet.sql.impl.processors.RootResultConsumerSink", "com.hazelcast.jet.impl.execution.ProcessorTasklet",
                           "com.hazelcast.jet.impl.execution.ExecutionContext", "com.hazelcast.jet.impl.LightMasterContext",
-                          "com.hazelcast.client.impl.ClientEndpointImpl", "com.hazelcast.jet.sql.impl.SqlPlanImpl$SelectPlan"))
+                          "com.hazelcast.client.impl.ClientEndpointImpl", "com.hazelcast.jet.sql.impl.SqlPlanImpl$SelectPlan",
+                          "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask"))
 HS_SQL_ROW = "com.hazelcast.sql.impl.row.JetSqlRow"
 HS_SQL_ROWS = 2                 # rows sampled per cursor for the size of a row (HS_SAMPLES cursors at most)
 HS_CP_WORDS = {"semaphore": "semaphore", "lock": "FencedLock", "countdownlatch": "CountDownLatch", "atomiclong": "AtomicLong",
@@ -10867,7 +10868,7 @@ def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
     statement and by client, with what the rows take, estimated from a sample of them. nrows: JetSqlRow instances in the
     dump; parts_too: find every tasklet of each cursor's job (for --heap-exact, which measures what each cursor keeps
     alive). None when there is no cursor. The keys from _ are for --heap-exact (hs_sql_sum), not for the report."""
-    regs, sinks, job_of, started, eps, parts, plans = [], {}, {}, {}, {}, {}, {}
+    regs, sinks, job_of, started, eps, parts, plans, windows = [], {}, {}, {}, {}, {}, {}, []
     for cid, items in caps.items():
         if hm.cname(cid) == "com.hazelcast.jet.sql.impl.processors.RootResultConsumerSink":
             for oid, data in items:             # a light job's sink -> the result producer it writes into
@@ -10893,6 +10894,11 @@ def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
                     if fd.string(k) == "__sql.queryText":
                         text = fd.string(v)
                 job_of[prod] = (jid, text)
+        elif cn == "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask":
+            for _oid, data in items:            # a periodic task: the window it waits in (System.nanoTime())
+                t, per = hm.value(cid, data, "time"), hm.value(cid, data, "period")
+                if t and per:
+                    windows.append((t - abs(per), t))
         elif cn == "com.hazelcast.jet.sql.impl.SqlPlanImpl$SelectPlan":
             for _oid, data in items:            # a cached plan: its SQL text, by the row metadata its results share
                 plans[hm.value(cid, data, "rowMetadata")] = fd.string(hm.value(cid, data, "query"))
@@ -10959,6 +10965,31 @@ def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
             curs.append(c)
     if not curs:
         return None
+    # how long ago each cursor was opened: its createdAt (System.nanoTime() when the member handed out its first page)
+    # against the same clock at the dump, from the periodic tasks; else from its light job's start (while it runs)
+    clock = hs_nano_now(windows)
+    ats = [c["at"] for c in curs if c["at"] is not None]
+    if clock and ats and clock[0] < max(ats) - 5 * 10 ** 9:
+        clock = None                            # a cursor opened after the dump: the tasks do not tell the time
+    for c in curs:
+        if clock and c["at"] is not None:
+            c["age"] = max(0, clock[0] - c["at"]) // 1000000
+        elif c["start"] and epoch:
+            c["age"] = max(0, epoch - c["start"])
+        else:
+            c["age"] = None
+    # a cursor whose text is nowhere (its job is over, and its plan is not the cached one: two clients prepared the same
+    # query at once) gets the statement of the same columns, when only one statement has them
+    by_cols = {}
+    for c in curs:
+        if c["sql"] and c["names"]:
+            by_cols.setdefault((tuple(c["names"]), tuple(c["types"])), set()).add(c["sql"])
+    for c in curs:
+        c["guess"] = False
+        if not c["sql"] and c["names"]:
+            texts = by_cols.get((tuple(c["names"]), tuple(c["types"])))
+            if texts and len(texts) == 1:
+                c["sql"], c["guess"] = next(iter(texts)), True
     # the size of a row: a few rows of cursors spread over the statements and clients, followed reference by reference
     order = sorted((c for c in curs if c["row_ids"]), key=lambda c: (hs_sql_key(c), c["client"] or "", c["at"] or 0))
     pick = order[::max(1, len(order) // HS_SAMPLES)][:HS_SAMPLES]
@@ -10986,9 +11017,29 @@ def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
         c["bytes"] = int(round((c["rows"] + c["fly"]) * c["row_b"])) + ((ahdr + c["cap"] * ref + 7) & ~7 if c["cap"] else 0)
     out = {"n": len(curs), "open": sum(1 for c in curs if not c["closed"]), "rows": queued, "fly": fly, "all_rows": nrows,
            "row_b": int(round(avg_all)), "sampled": len(all_rows), "regs": len(regs), "epoch": epoch, "exact": False,
+           "clock": list(clock[1:]) if clock else None,
            "_curs": curs, "_eps": eps, "_per_stmt": dict((k, len(v)) for k, v in per_stmt.items())}
     hs_sql_sum(out)
     return out
+
+
+def hs_nano_now(windows):
+    """System.nanoTime() at the dump, from the JVM's periodic scheduled tasks: each one that has run and is not late
+    waits between its last run and its next (time - period, time), and the dump falls in all of those windows. The
+    middle of the stretch most windows share, or None when too few agree. Returns (nanos, tasks agreeing, of tasks,
+    width of the stretch in ms)."""
+    if len(windows) < 3:
+        return None
+    ev = sorted([(lo, 1) for lo, _hi in windows] + [(hi, -1) for _lo, hi in windows], key=lambda e: (e[0], -e[1]))
+    best = cur = 0
+    a = b = None
+    for i, (x, d) in enumerate(ev):
+        cur += d
+        if cur > best:
+            best, a, b = cur, x, ev[i + 1][0] if i + 1 < len(ev) else x
+    if best < max(3, len(windows) // 2):
+        return None
+    return (a + b) // 2, best, len(windows), round((b - a) / 1e6, 1)
 
 
 def hs_sql_key(c):
@@ -11006,8 +11057,12 @@ def hs_sql_sum(out):
         if s_ is None:
             s_ = stmts[k] = {"sql": c["sql"], "cols": c["ncol"], "names": c["names"][:40], "types": c["types"][:40], "n": 0, "open": 0,
                              "rows": 0, "fly": 0.0, "bytes": 0, "clients": set(), "stream": c["stream"], "row_b": int(round(c["row_b"])),
-                             "sampled": out["_per_stmt"].get(k, 0)}
+                             "sampled": out["_per_stmt"].get(k, 0), "guess": 0, "oldest": None, "newest": None}
         s_["n"] += 1
+        s_["guess"] += c["guess"]
+        if c["age"] is not None:
+            s_["oldest"] = max(s_["oldest"] or 0, c["age"])
+            s_["newest"] = c["age"] if s_["newest"] is None else min(s_["newest"], c["age"])
         s_["open"] += not c["closed"]
         s_["rows"] += c["rows"]
         s_["fly"] += c["fly"]
@@ -11019,16 +11074,17 @@ def hs_sql_sum(out):
             e = eps.get(u) or {}
             cl = clients[u] = {"uuid": u, "name": e.get("name"), "type": e.get("type"), "ver": e.get("ver"), "addr": e.get("addr"),
                                "labels": e.get("labels") or [], "since": e.get("since"), "gone": u not in eps or e.get("destroyed", False),
-                               "n": 0, "open": 0, "rows": 0, "fly": 0.0, "bytes": 0, "first": None, "last": None, "stmts": set()}
+                               "n": 0, "open": 0, "rows": 0, "fly": 0.0, "bytes": 0, "oldest": None, "newest": None, "aged": 0, "stmts": set()}
         cl["n"] += 1
         cl["open"] += not c["closed"]
         cl["rows"] += c["rows"]
         cl["fly"] += c["fly"]
         cl["bytes"] += c["bytes"]
         cl["stmts"].add(k)
-        if c["start"]:
-            cl["first"] = min(cl["first"] or c["start"], c["start"])
-            cl["last"] = max(cl["last"] or 0, c["start"])
+        if c["age"] is not None:
+            cl["aged"] += 1
+            cl["oldest"] = max(cl["oldest"] or 0, c["age"])
+            cl["newest"] = c["age"] if cl["newest"] is None else min(cl["newest"], c["age"])
     keys = sorted(stmts, key=lambda k: -stmts[k]["bytes"])
     for k in keys:
         stmts[k]["clients"] = len(stmts[k]["clients"])
@@ -11037,11 +11093,11 @@ def hs_sql_sum(out):
         cl["stmts"] = sorted(keys.index(k) for k in cl["stmts"])
         cl["fly"] = int(round(cl["fly"]))
     ats = [c["at"] for c in curs if c["at"] is not None]
-    starts = [c["start"] for c in curs if c["start"]]
+    ages = [c["age"] for c in curs if c["age"] is not None]
     out.update(bytes=sum(c["bytes"] for c in curs), span_ns=(max(ats) - min(ats)) if len(ats) > 1 else None,
-               first=min(starts) if starts else None, last=max(starts) if starts else None, stmts=[stmts[k] for k in keys],
+               oldest=max(ages) if ages else None, newest=min(ages) if ages else None, aged=len(ages), stmts=[stmts[k] for k in keys],
                clients=sorted(clients.values(), key=lambda c: (-c["bytes"], -c["n"])),
-               cursors=[dict((x, c[x]) for x in ("client", "closed", "rows", "cap", "bytes", "start", "id")) for c in
+               cursors=[dict((x, c[x]) for x in ("client", "closed", "rows", "cap", "bytes", "age", "id")) for c in
                         sorted(curs, key=lambda c: -c["bytes"])[:500]])
     return out
 
@@ -12107,7 +12163,8 @@ def sql_text(d):
         format(q["open"], ","), len(q["clients"]), "" if len(q["clients"]) == 1 else "s", format(q["rows"] + (0 if q["exact"] else q["fly"]), ","),
         "" if q["exact"] else "about ", human_size(q["bytes"]), 100.0 * q["bytes"] / d["bytes"] if d.get("bytes") else 0,
         "all of one statement" if len(q["stmts"]) == 1 else "%d statements, the largest" % len(q["stmts"])) + \
-        " (%s, %s columns)" % ((st["sql"] or "SQL text not in the dump")[:80], st["cols"] or 0)
+        " (%s, %s columns)" % ((st["sql"] or "SQL text not in the dump")[:80], st["cols"] or 0) + \
+        ("; opened from %s to %s before the dump" % (human_dur(q["oldest"] / 1000.0), human_dur(q["newest"] / 1000.0)) if q.get("oldest") is not None else "")
 
 
 def keep_text(d):
@@ -20859,13 +20916,18 @@ function sqlHeapCard(host, d, rerender) {
   el("h3", null, cap, "SQL cursors that clients keep open");
   el("span", "note", cap, fmtInt(q.n) + " cursor" + (q.n === 1 ? "" : "s") + " · " + fmtInt(q.clients.length) + " client" + (q.clients.length === 1 ? "" : "s") + " · " +
     fmtInt(q.stmts.length) + " statement" + (q.stmts.length === 1 ? "" : "s") + " · sizes " + (q.exact ? "exact (--heap-exact)" : "estimated"));
-  const age = t => q.epoch && t ? dur(Math.max(0, q.epoch - t) / 1000) : null, closed = q.n - q.open;
+  const age = t => q.epoch && t ? dur(Math.max(0, q.epoch - t) / 1000) : null, ago = ms => dur(ms / 1000), closed = q.n - q.open;
+  const opened = x => x.oldest == null ? "–" : (x.oldest - x.newest < 1000 ? ago(x.oldest) + " before" : "from " + ago(x.oldest) + " to " + ago(x.newest) + " before") +
+    (x.aged != null && x.aged < x.n ? " (" + fmtInt(x.aged) + " of " + fmtInt(x.n) + ")" : "");
+  const howOld = q.clock ? "when the member handed out its first page (QueryClientState.createdAt, System.nanoTime()), against the same clock at the dump: " +
+    fmtInt(q.clock[0]) + " of the JVM's " + fmtInt(q.clock[1]) + " periodic tasks agree on it to within " + q.clock[2] + " ms" : "when its light job started (known while the job runs)";
   el("p", "lead", c, "A client that runs a query gets the first page of its rows; the member keeps the query open until the client has fetched every row or closes it. " +
     "Meanwhile the result's buffer (up to 4,096 rows) stays on the member, and once it is full the query's light job waits, holding the rows it has in flight. " +
     fmtInt(q.open) + " cursor" + (q.open === 1 ? " is" : "s are") + " open here" + (closed ? " (and " + fmtInt(closed) + " closed, waiting to be cleaned up)" : "") +
     ", holding " + fmtInt(q.rows) + " rows in their buffers" + (!q.exact && q.fly ? " and about " + fmtInt(q.fly) + " more in flight in their jobs" : "") + ": " +
     (q.exact ? "" : "about ") + fmtBytes(q.bytes) + (d.bytes ? ", " + pctOf(q.bytes, d.bytes) + " of the objects in the dump" : "") + ". " +
-    (q.first && q.epoch ? "The oldest was opened " + age(q.first) + " before the dump, the newest " + age(q.last) + " before it. " : "") +
+    (q.oldest != null ? "The oldest was opened " + ago(q.oldest) + " before the dump, the newest " + ago(q.newest) + " before it" +
+      (q.aged < q.n ? " (of the " + fmtInt(q.aged) + " whose time is known)" : "") + ". " : "") +
     "They stay until their client fetches the rest, closes them, or disconnects: a client that keeps running queries without reading them to the end piles them up, and the heap grows with them. " +
     "The applications must close the results they do not read to the end (Java: try-with-resources on SqlResult; Python: with client.sql.execute(...).result() as result, or result.close()).");
   const kp = el("div", "kpis", c);
@@ -20883,11 +20945,13 @@ function sqlHeapCard(host, d, rerender) {
     { key: "q", label: "Statement", val: stmtName, cls: "wrapcell mono", title: st => st.sql || "" },
     { key: "c", label: "Columns", val: st => st.cols || 0, fmt: st => fmtInt(st.cols || 0) + (st.names.length ? ": " + st.names.slice(0, 12).join(", ") + (st.cols > 12 ? ", ..." : "") : ""),
       cls: "wrapcell", title: st => st.names.map((n, i) => n + " " + (st.types[i] || "")).join(", ") + (st.cols > st.names.length ? ", ..." : "") },
-    { key: "n", label: "Cursors", num: true, val: st => st.n, fmt: st => fmtInt(st.n) + (st.n > st.open ? " (" + fmtInt(st.n - st.open) + " closed)" : "") },
+    { key: "n", label: "Cursors", num: true, val: st => st.n, fmt: st => fmtInt(st.n) + (st.n > st.open ? " (" + fmtInt(st.n - st.open) + " closed)" : "") + (st.guess ? " *" : ""),
+      title: st => st.guess ? fmtInt(st.guess) + " of them by their columns: the SQL text of their own job or plan is no longer in the dump, and this is the one statement with the same columns" : "" },
     { key: "u", label: "Clients", num: true, val: st => st.clients, fmt: st => fmtInt(st.clients) },
     { key: "r", label: "Rows held", num: true, val: st => st.rows, fmt: st => fmtInt(st.rows) + (!q.exact && st.fly ? " + ~" + fmtInt(st.fly) : ""), title: () => q.exact ? "in their result buffers" : "in their result buffers + in flight in their jobs (shared out evenly)" },
     { key: "b", label: "Memory", num: true, val: st => st.bytes, fmt: st => (q.exact ? "" : "≈ ") + fmtBytes(st.bytes), title: st => q.exact ? "exact" : fmtBytes(st.row_b) + " a row, from " + fmtInt(st.sampled) + " of its rows" },
-    { key: "s", label: "Of the dump", num: true, val: st => st.bytes, fmt: st => pctOf(st.bytes, d.bytes) }
+    { key: "s", label: "Of the dump", num: true, val: st => st.bytes, fmt: st => pctOf(st.bytes, d.bytes) },
+    { key: "o", label: "Opened", num: true, val: st => st.oldest || 0, fmt: opened, title: () => "each cursor opened " + howOld }
   ], q.stmts, state.sqlStmtSort || (state.sqlStmtSort = { key: "b", dir: -1 }), rerender, null, "");
   el("h4", "subhead", c, "By client");
   sortableTable(el("div", "table-wrap", c), [
@@ -20899,12 +20963,12 @@ function sqlHeapCard(host, d, rerender) {
     { key: "r", label: "Rows held", num: true, val: x => x.rows, fmt: x => fmtInt(x.rows) + (!q.exact && x.fly ? " + ~" + fmtInt(x.fly) : "") },
     { key: "b", label: "Memory", num: true, val: x => x.bytes, fmt: x => (q.exact ? "" : "≈ ") + fmtBytes(x.bytes) },
     { key: "s", label: "Of the dump", num: true, val: x => x.bytes, fmt: x => pctOf(x.bytes, d.bytes) },
-    { key: "o", label: "Opened", num: true, val: x => x.first || 0, fmt: x => x.first && q.epoch ? (x.first === x.last ? age(x.first) + " before" : "from " + age(x.first) + " to " + age(x.last) + " before") : "–",
-      title: () => "when the cursors' jobs started, before the dump was taken" },
+    { key: "o", label: "Opened", num: true, val: x => x.oldest || 0, fmt: opened, title: () => "each cursor opened " + howOld },
     { key: "a", label: "Address", val: x => x.addr || "", cls: "wrapcell mono" }
   ], q.clients, state.sqlCliSort || (state.sqlCliSort = { key: "b", dir: -1 }), rerender, null, "");
   el("p", "hint", c, "Read from the member's registry of client cursors (QueryClientStateRegistry): each cursor's client, its result's columns and the rows its buffer holds (the queue's own counters, exact). " +
-    "The statement is the SQL text its light job carries, else the cached plan's. " + (q.exact ? "Memory is exact: what only the cursor's result and its light job keep alive (--heap-exact). " :
+    "Opened: before the dump, each cursor " + howOld + ". " +
+    "The statement is the SQL text its light job carries, else the cached plan's" + (q.stmts.some(st => st.guess) ? "; *: some cursors have neither (their job is over, their plan is not the one cached), and get the one statement with the same columns" : "") + ". " + (q.exact ? "Memory is exact: what only the cursor's result and its light job keep alive (--heap-exact). " :
     "Memory is estimated: the rows held times the size of a row, from " + fmtInt(q.sampled) + " rows followed reference by reference; the rows in flight are the dump's JetSqlRows that are not in a buffer, shared out evenly over the cursors with a job. --heap-exact measures what each cursor keeps alive. ") +
     "In Eclipse MAT (OQL): SELECT * FROM com.hazelcast.sql.impl.state.QueryClientState");
 }
