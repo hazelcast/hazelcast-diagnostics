@@ -143,8 +143,8 @@ the names of destroyed ones each keeps (the JVM's own counts, true in a cut file
 hold, and what they take of the heap, estimated from a sample of their entries. And what the instances of the most
 numerous classes hold on their own (estimated from a stratified random sample of each, followed reference by reference,
 with a 95% range and held to what the dump holds of each kind of object): the owner of the byte[], String and map nodes
-that a class histogram lists first; with --heap-exact, what they keep alive instead (their retained size, exact, over
-the whole object graph: a few more readings of the dump, 2 bytes of memory per object). After hprof_oome_check.py and
+that a class histogram lists first: by default what they keep alive (their retained size, exact, over the whole object
+graph: a few more readings of the dump, 2 bytes of memory per object), with --heap-estimate a sample's estimate. After hprof_oome_check.py and
 hprof_heap_check.py.
 
 CP objects kept: cp.<kind>.summary.live.count and .destroyed.count (semaphore, lock, countdownlatch, atomiclong,
@@ -220,7 +220,7 @@ import tempfile
 import time
 import zlib
 
-__version__ = "2.25.2"
+__version__ = "2.26.0"
 
 # --------------------------------------------------------------------------- line formats
 # "27-10-2026 15:21:16 1793114476412 Name[..."   (the epoch millis are optional)
@@ -9606,7 +9606,7 @@ class HsAcc(object):
         self.nclass = 0
         self.stop = False
         self.rnd = None                     # the walk's random numbers (which instances to keep): the same each run
-        self.seeds = None                   # for --heap-exact: every GC root's object, what every class holds (array of ids)
+        self.seeds = None                   # for the exact pass: every GC root's object, what every class holds (array of ids)
 
     def export(self):
         return (dict((k, v[0]) for k, v in self.inst.items()), self.oarr, self.parr, self.roots, self.troots, self.jframes, self.cap,
@@ -10866,8 +10866,8 @@ def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
     whether it is closed, its result's columns, the rows its result queue holds (the light job stops when the queue is
     full and waits for the client to fetch them), and its statement (the SQL text its light job carries); then by
     statement and by client, with what the rows take, estimated from a sample of them. nrows: JetSqlRow instances in the
-    dump; parts_too: find every tasklet of each cursor's job (for --heap-exact, which measures what each cursor keeps
-    alive). None when there is no cursor. The keys from _ are for --heap-exact (hs_sql_sum), not for the report."""
+    dump; parts_too: find every tasklet of each cursor's job (for the exact pass, which measures what each cursor keeps
+    alive). None when there is no cursor. The keys from _ are for the exact pass (hs_sql_sum), not for the report."""
     regs, sinks, job_of, started, eps, parts, plans, windows = [], {}, {}, {}, {}, {}, {}, []
     for cid, items in caps.items():
         if hm.cname(cid) == "com.hazelcast.jet.sql.impl.processors.RootResultConsumerSink":
@@ -10878,7 +10878,7 @@ def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
         if cn == HS_SQL_REG or cn.endswith(".QueryClientStateRegistry"):     # (its package in some versions)
             regs.extend(oid for oid, _d in items)
         elif cn == "com.hazelcast.jet.impl.execution.ProcessorTasklet":
-            for oid, data in items:             # every tasklet's job (--heap-exact); the sink's: the job's config (its SQL text)
+            for oid, data in items:             # every tasklet's job (the exact pass); the sink's: the job's config (its SQL text)
                 ctx = hm.value(cid, data, "context")
                 prod = sinks.get(hm.value(cid, data, "processor"))
                 if not prod and not parts_too:
@@ -11005,7 +11005,7 @@ def hs_sql(fd, hm, caps, est, ref, ahdr, epoch, nrows=None, parts_too=False):
             all_rows.append(d[0])
     avg_all = sum(all_rows) / float(len(all_rows)) if all_rows else 0.0
     # the rows the light jobs hold in flight (between their processors): the JetSqlRows not in a result queue, shared out
-    # evenly over the cursors with a job (an estimate; --heap-exact counts what each job holds)
+    # evenly over the cursors with a job (an estimate; the exact pass counts what each job holds)
     queued = sum(c["rows"] for c in curs)
     fly = max(0, (nrows or 0) - queued)
     with_job = sum(1 for c in curs if c["job"] is not None)
@@ -11048,7 +11048,7 @@ def hs_sql_key(c):
 
 
 def hs_sql_sum(out):
-    """The cursors of hs_sql by statement and by client (again after --heap-exact has measured each one)."""
+    """The cursors of hs_sql by statement and by client (again after the exact pass has measured each one)."""
     curs, eps = out["_curs"], out["_eps"]
     stmts, clients = {}, {}
     for c in curs:
@@ -11273,7 +11273,7 @@ def hs_static(hm, statics, cls, field):
     return None
 
 
-# ---- --heap-exact: what the instances of a class keep alive, exactly (their retained size, as Eclipse MAT has it for a
+# ---- the exact pass: what the instances of a class keep alive, exactly (their retained size, as Eclipse MAT has it for a
 # set of objects: what nothing but them leads to from the GC roots). Every object gets a mask: bit 15 when the GC roots
 # reach it, bit k when they reach it without going through an instance of candidate class k; an object with bit 15 and
 # not bit k is kept alive by class k. The masks only grow, so the order of the work does not matter: the heap is cut into
@@ -11830,7 +11830,7 @@ def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=Non
     """The whole look at a plain .hprof file (see above): a dict for the report, None when the file cannot be read this
     way (a .gz, no heap data). seconds: at most that long walking the heap data, and HS_LOOKUP_SECONDS (or seconds, when
     less) reading objects by id after it. exact: minutes at most for what the most numerous classes keep alive, worked
-    out exactly (--heap-exact; None: estimated); progress: told how that goes."""
+    out exactly (the exact pass; None: estimated); progress: told how that goes."""
     started = time.time()
     top = hs_top(path)
     if top is None or not top["segs"]:
@@ -11944,7 +11944,7 @@ def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=Non
         T.errors.extend(errors)
         T.cut += cut
         T.nclass += nclass
-    seeds = array.array("Q")                        # --heap-exact: the GC roots and what the classes hold
+    seeds = array.array("Q")                        # the exact pass: the GC roots and what the classes hold
     args = (path, ids, est, focus, ref, ahdr, False, block, bool(exact))
     pool = None
     if jobs > 1 and total_data >= (64 << 20):
@@ -12104,12 +12104,18 @@ def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=Non
                         hs_sql_sum(out["sql"])
                     if keep["rows"]:
                         out["keep"] = keep
-                elif note:
-                    note("the exact pass over %s did not finish in %d min (--heap-exact-minutes): what the most numerous objects hold is "
-                         "estimated" % (path, exact))
-        elif exact and note:
-            note("no exact pass over %s: %s" % (path, "the heap is not written in address order (ZGC, Shenandoah)" if not fd.usable else
-                                                 "the time limit (--heap-seconds) cut the reading" if partial else "it was not read whole"))
+                else:
+                    out["noexact"] = "it ran past --heap-exact-minutes (%d)" % exact
+                    if note:
+                        note("the exact pass over %s did not finish in %d min (--heap-exact-minutes): what the most numerous objects hold is "
+                             "estimated" % (path, exact))
+        elif exact:
+            out["noexact"] = ("the heap is not written in address order (ZGC, Shenandoah)" if not fd.usable else
+                              "the time limit (--heap-seconds) cut the first reading" if partial else "the dump was not read whole")
+            if note:
+                note("no exact pass over %s: %s" % (path, out["noexact"]))
+        else:
+            out["noexact"] = "--heap-estimate"
         if not fd.timed_out and fd.usable and "keep" not in out:
             try:
                 # what the dump holds of each kind of object, exactly: no estimate of a class's share goes past it
@@ -12127,7 +12133,7 @@ def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=Non
         sc["timed_out"] = fd.timed_out or fd.short
     finally:
         fd.close()
-    if out.get("sql"):                              # what --heap-exact needed of the cursors stays here
+    if out.get("sql"):                              # what the exact pass needed of the cursors stays here
         for k in [k for k in out["sql"] if k.startswith("_")]:
             del out["sql"][k]
     sc["secs"] = round(time.time() - started, 1)
@@ -12392,7 +12398,7 @@ def export_dumps(text_files, heap_paths, members, lms, ctx, args, root):
             sc = None
             try:                            # the whole dump by address (a plain .hprof): histogram, stacks, registries
                 sc = hprof_scan(path, deadline_s, getattr(args, "heap_jobs", None), warn,
-                                max(1, getattr(args, "heap_exact_minutes", 60)) if getattr(args, "heap_exact", False) else None,
+                                max(1, getattr(args, "heap_exact_minutes", 60)) if getattr(args, "heap_exact", True) else None,
                                 None if args.quiet else lambda s: sys.stderr.write("    %s\n" % s))
             except (OSError, EOFError, struct.error, IndexError, KeyError, ValueError, zlib.error, MemoryError) as e:
                 warn("cannot scan the heap dump %s: %s" % (path, e))
@@ -12520,13 +12526,14 @@ def build_arg_parser():
                          "covers what it read; 0: the time the dump was taken only)")
     ap.add_argument("--heap-jobs", type=int, default=None, metavar="N",
                     help="worker processes that read a heap dump (default: one per CPU, 8 at most; 1: none)")
-    ap.add_argument("--heap-exact", action="store_true",
-                    help="work out exactly what the instances of the most numerous classes keep alive (their retained size, "
-                         "as Eclipse MAT has it), and what each SQL cursor left open keeps alive, over the whole object graph "
-                         "of a plain .hprof, instead of estimating them from a sample: several more readings of the dump, and "
-                         "about 2 bytes of memory per object (4 with SQL cursors)")
+    ap.add_argument("--heap-estimate", dest="heap_exact", action="store_false", default=True,
+                    help="estimate what the instances of the most numerous classes and the SQL cursors left open hold, from a "
+                         "sample, instead of working it out exactly over the whole object graph of a plain .hprof (the default: "
+                         "their retained size, as Eclipse MAT has it; several more readings of the dump, and about 2 bytes of "
+                         "memory per object, 4 with SQL cursors)")
+    ap.add_argument("--heap-exact", dest="heap_exact", action="store_true", help=argparse.SUPPRESS)     # the default since 2.26.0
     ap.add_argument("--heap-exact-minutes", type=int, default=60, metavar="N",
-                    help="at most N minutes per dump for --heap-exact (default 60); past it, the estimate")
+                    help="at most N minutes per dump for the exact figures (default 60); past it, the estimate")
     ap.add_argument("--open", action="store_true", help="open the report in a browser when done")
     ap.add_argument("-q", "--quiet", action="store_true", help="don't print progress")
     ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -13857,9 +13864,10 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         UUID; its name, type, version, address and labels from its <code>ClientEndpointImpl</code>), whether it is closed,
         its result's columns, the rows in its buffer (the queue's own counters), when its job started, and its statement
         (the SQL text its light job carries, <code>__sql.queryText</code>, else the cached plan's). By statement and by
-        client, with what they hold: the rows times the size of a row (some rows followed reference by reference), plus
-        the dump's other <code>JetSqlRow</code>s, in flight in the jobs, shared out evenly; with
-        <code>--heap-exact</code>, exactly what only each cursor's result and its light job keep alive. A hundred open
+        client, with what they hold: exactly what only each cursor's result and its light job keep alive (the exact
+        pass, below); with <code>--heap-estimate</code>, or when the exact pass cannot run, the rows times the size of a
+        row (some rows followed reference by reference), plus the dump's other <code>JetSqlRow</code>s, in flight in the
+        jobs, shared out evenly. A hundred open
         cursors, or a tenth of the dump, is red: on the Overview, in <i>What happened</i> and on the Dumps tab.</li>
       <li><b>CP Subsystem objects in a heap dump</b>: every registry of semaphores, FencedLocks and CountDownLatches
         (<code>ResourceRegistry</code>) is read: its CP group, the objects alive (<code>resources</code>) and the names of
@@ -13872,14 +13880,16 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         shares with its copy counts once), times its counts. A quarter of the dump or more held by the registries, or a
         million destroyed names, is red. <b>What the most numerous objects hold</b> does the same for the classes with
         the most instances that are not the JDK's, so that the byte[], String and map nodes at the top of a class
-        histogram get an owner. The instance counts are the dump's own; what the instances hold is an estimate: while it
+        histogram get an owner: by default exactly (the exact pass, below). With <code>--heap-estimate</code>, or when the
+        exact pass cannot run (the dump not read whole, not written in address order, or past
+        <code>--heap-exact-minutes</code>), what the instances hold is estimated instead: while it
         reads the dump, the walk keeps a few instances of each class picked at random from each part of it (reservoir
         sampling), and 24 of them (48 when each reaches few objects) are followed, each standing for the instances of its
         part of the dump (stratified sampling: no part of the dump weighs more than its instances). The page gives a
         95% range (two standard errors, parts taken together where one has a single instance followed), and no kind of
         object (a class, <code>byte[]</code>, <code>Object[]</code>...) counts for more than the dump holds of it. A class
         whose instances mostly sit inside another one's (a map inside the object that owns it) is marked so; such rows
-        overlap and do not add up to the dump. With <code>--heap-exact</code> they are worked out exactly instead: what all
+        overlap and do not add up to the dump. The exact pass works out instead what all
         the instances of each class keep alive (the objects the GC roots reach only through them: their retained size,
         as Eclipse MAT has it for a set of objects), over every reference in the dump. Each object gets one bit per class
         and one for being reachable at all; the GC roots (and what every class holds: its static fields, its class
@@ -20915,7 +20925,7 @@ function sqlHeapCard(host, d, rerender) {
   c.id = "heap-sql";
   el("h3", null, cap, "SQL cursors that clients keep open");
   el("span", "note", cap, fmtInt(q.n) + " cursor" + (q.n === 1 ? "" : "s") + " · " + fmtInt(q.clients.length) + " client" + (q.clients.length === 1 ? "" : "s") + " · " +
-    fmtInt(q.stmts.length) + " statement" + (q.stmts.length === 1 ? "" : "s") + " · sizes " + (q.exact ? "exact (--heap-exact)" : "estimated"));
+    fmtInt(q.stmts.length) + " statement" + (q.stmts.length === 1 ? "" : "s") + " · sizes " + (q.exact ? "exact" : "estimated"));
   const age = t => q.epoch && t ? dur(Math.max(0, q.epoch - t) / 1000) : null, ago = ms => dur(ms / 1000), closed = q.n - q.open;
   const opened = x => x.oldest == null ? "–" : (x.oldest - x.newest < 1000 ? ago(x.oldest) + " before" : "from " + ago(x.oldest) + " to " + ago(x.newest) + " before") +
     (x.aged != null && x.aged < x.n ? " (" + fmtInt(x.aged) + " of " + fmtInt(x.n) + ")" : "");
@@ -20968,8 +20978,8 @@ function sqlHeapCard(host, d, rerender) {
   ], q.clients, state.sqlCliSort || (state.sqlCliSort = { key: "b", dir: -1 }), rerender, null, "");
   el("p", "hint", c, "Read from the member's registry of client cursors (QueryClientStateRegistry): each cursor's client, its result's columns and the rows its buffer holds (the queue's own counters, exact). " +
     "Opened: before the dump, each cursor " + howOld + ". " +
-    "The statement is the SQL text its light job carries, else the cached plan's" + (q.stmts.some(st => st.guess) ? "; *: some cursors have neither (their job is over, their plan is not the one cached), and get the one statement with the same columns" : "") + ". " + (q.exact ? "Memory is exact: what only the cursor's result and its light job keep alive (--heap-exact). " :
-    "Memory is estimated: the rows held times the size of a row, from " + fmtInt(q.sampled) + " rows followed reference by reference; the rows in flight are the dump's JetSqlRows that are not in a buffer, shared out evenly over the cursors with a job. --heap-exact measures what each cursor keeps alive. ") +
+    "The statement is the SQL text its light job carries, else the cached plan's" + (q.stmts.some(st => st.guess) ? "; *: some cursors have neither (their job is over, their plan is not the one cached), and get the one statement with the same columns" : "") + ". " + (q.exact ? "Memory is exact: what only the cursor's result and its light job keep alive, over the whole object graph. " :
+    "Memory is estimated: the rows held times the size of a row, from " + fmtInt(q.sampled) + " rows followed reference by reference; the rows in flight are the dump's JetSqlRows that are not in a buffer, shared out evenly over the cursors with a job" + (d.noexact ? " (the exact figures are missing: " + d.noexact + ")" : "") + ". ") +
     "In Eclipse MAT (OQL): SELECT * FROM com.hazelcast.sql.impl.state.QueryClientState");
 }
 // the CP Subsystem's registries: what is alive, the destroyed names kept, the copies that Raft snapshots hold, what they take
@@ -21107,14 +21117,14 @@ function ownCard(host, d, rerender) {
   el("p", "hint", c, "How: the walk keeps a few instances of each class picked at random from every part of the dump; " + d.scan.samples + " of them (" + 2 * d.scan.samples +
     " when each reaches few objects) are followed reference by reference, each standing for the instances of its part. The range is two standard errors of that estimate (wider than needed when parts are taken together). " +
     "≤: a kind of object it is made of was held to what the dump holds of it. ?: a followed instance reaches more than " + d.scan.deep + " objects; what it reaches may be shared with instances that were not followed, so the total can be too high. " +
-    "For exact figures (what the instances keep alive, over the whole object graph), run the parser with --heap-exact.");
+    "The exact figures (what the instances keep alive, over the whole object graph) are worked out by default" + (d.noexact ? "; not for this dump: " + d.noexact : "") + ".");
 }
-// what the instances of the most numerous classes keep alive, worked out exactly over the whole object graph (--heap-exact)
+// what the instances of the most numerous classes keep alive, worked out exactly over the whole object graph
 function keepCard(host, d, rerender) {
   const k = d.keep, rows = k.rows, c = el("section", "card", host), cap = el("div", "cap", c);
   c.id = "heap-own";
   el("h3", null, cap, "What the most numerous objects keep alive: exact");
-  el("span", "note", cap, "over the whole object graph (--heap-exact) · " + fmtInt(k.rounds) + " round" + (k.rounds === 1 ? "" : "s") + " over " + fmtInt(k.groups) + " parts of the dump · " + k.secs + " s");
+  el("span", "note", cap, "over the whole object graph · " + fmtInt(k.rounds) + " round" + (k.rounds === 1 ? "" : "s") + " over " + fmtInt(k.groups) + " parts of the dump · " + k.secs + " s");
   const dead = Math.max(0, d.bytes - k.live[1]);
   el("p", "lead", c, "For the classes with the most instances that are not the JDK's: what all the instances of each keep alive together, " +
     "every object that the GC roots reach only through them, so that it would be freed if they were all gone (their retained size, as Eclipse MAT has it for a set of objects). " +
