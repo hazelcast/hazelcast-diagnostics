@@ -230,7 +230,7 @@ import tempfile
 import time
 import zlib
 
-__version__ = "2.28.1"
+__version__ = "2.28.3"
 
 # --------------------------------------------------------------------------- line formats
 # "27-10-2026 15:21:16 1793114476412 Name[..."   (the epoch millis are optional)
@@ -7524,6 +7524,57 @@ HPROF_ROOTS = {0xFF: "unknown", 0x01: "JNI global", 0x02: "JNI local", 0x03: "Ja
                0x06: "thread block", 0x07: "busy monitor", 0x08: "thread"}
 
 
+HPROF_UNPACK_SPARE = 2 << 30   # free disk space left when a gzipped heap dump is unpacked for the whole-dump reading
+
+
+def hprof_packed(path):
+    """Whether a heap dump is gzip (by its first bytes: jcmd GC.heap_dump -gz=1 keeps the name it is given)."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"\x1f\x8b"
+    except OSError:
+        return False
+
+
+def hprof_unpack(path, where, progress=None):
+    """A gzipped heap dump unpacked to a plain .hprof in a new folder under `where`, for what reads a dump by address (the
+    whole-dump reading and its exact pass: a .gz can only be read in order): (folder, file, None), or (None, None, why not)
+    when the disk would keep less than HPROF_UNPACK_SPARE free, or it cannot be written. The caller deletes the folder."""
+    try:
+        os.makedirs(where, exist_ok=True)
+        if shutil.disk_usage(where).free < HPROF_UNPACK_SPARE + os.path.getsize(path):
+            return None, None, "there was no room to unpack it in %s" % where
+        d = tempfile.mkdtemp(prefix=".hz-unpacked-", dir=where)
+    except OSError as e:
+        return None, None, "it could not be unpacked in %s (%s)" % (where, e)
+    base = os.path.basename(path)
+    out = os.path.join(d, base[:-3] if base.lower().endswith(".gz") else base + ".hprof")
+    t0, n, why, step = time.time(), 0, None, 1 << 30
+    try:
+        with gzip.open(path, "rb") as src, open(out, "wb") as dst:
+            while True:
+                b = src.read(16 << 20)
+                if not b:
+                    break
+                dst.write(b)
+                n += len(b)
+                if n >= step:                       # about every GB: room left, how far
+                    step += 1 << 30
+                    if shutil.disk_usage(d).free < HPROF_UNPACK_SPARE:
+                        why = "the disk of %s ran short of room while unpacking it" % where
+                        break
+                    if progress:
+                        progress("unpacking it: %s so far" % human_size(n))
+    except (OSError, EOFError, zlib.error) as e:
+        why = "it could not be unpacked (%s)" % e
+    if why:
+        shutil.rmtree(d, ignore_errors=True)
+        return None, None, why
+    if progress:
+        progress("unpacked to a plain .hprof (what reads the dump by address needs one): %s in %.0f s, deleted when done" % (human_size(n), time.time() - t0))
+    return d, out, None
+
+
 def hprof_open(path):
     """The file, unpacked when it is gzip (by its first bytes: jcmd GC.heap_dump -gz=1 keeps the name it is given)."""
     with open(path, "rb") as f:
@@ -10620,9 +10671,13 @@ def lv_alert(lv, heap_bytes):
         dead, n = g.get("dsame", 0), g["same"]
         if dead and dead >= n:                  # made and dropped already: the rate of such requests is the problem
             state = ": %s, all of them garbage now (the next collection frees them)" % human_size(n * g["len"])
+        elif dead:
+            state = ": %s live: %s%s, and %s garbage (the next collection frees them)" % (
+                format(n - dead, ","), human_size((n - dead) * g["len"]), pct((n - dead) * g["len"]), format(dead, ","))
+        elif lv.get("exact"):
+            state = ": %s%s, all of them live (the GC roots reach them: a collection does not free them)" % (human_size(n * g["len"]), pct(n * g["len"]))
         else:
-            state = ": %s%s" % (human_size((n - dead) * g["len"]), pct((n - dead) * g["len"])) + \
-                (" (and %s more that are garbage)" % format(dead, ",") if dead else "")
+            state = ": %s%s; live or garbage not known (the exact pass did not run)" % (human_size(n * g["len"]), pct(n * g["len"]))
         parts.append("%s copies of one %s value%s%s" % (format(n, ","), human_size(g["len"]), what, state))
         w = lv_where_text(g, lv["conns"], 1)
         if w:
@@ -10767,7 +10822,12 @@ def lv_text(d):
             m = g["maps"][0]
             parts[-1] += ", in %s %s" % (m[0], m[1]) if m[1] else ", in several data structures"
         if g.get("dsame"):
-            parts[-1] += ", %s of them garbage" % format(g["dsame"], ",")
+            parts[-1] += ", all of them garbage" if g["dsame"] >= g["same"] else ", %s live and %s garbage" % (
+                format(g["same"] - g["dsame"], ","), format(g["dsame"], ","))
+        elif lv.get("exact"):
+            parts[-1] += ", all live"
+        elif g["same"] > 1:
+            parts[-1] += ", live or garbage not known (no exact pass)"
         t = lv_times_text(g.get("times"))
         if t:
             parts[-1] += ", " + t
@@ -13886,6 +13946,39 @@ def match_by_name(name, lane_files):
     return None
 
 
+def read_heap_dump(path, deadline_s, args, warn):
+    """A heap dump read for the report (a plain .hprof, or a .gz read in file order only): in full by address
+    (hprof_scan) when it can be, then in file order (read_hprof); None when it cannot be read."""
+    h = None
+    if not (deadline_s and deadline_s > 0):
+        return h
+    sc = None
+    try:                            # the whole dump by address (a plain .hprof): histogram, stacks, registries
+        sc = hprof_scan(path, deadline_s, getattr(args, "heap_jobs", None), warn,
+                        max(1, getattr(args, "heap_exact_minutes", 60)) if getattr(args, "heap_exact", True) else None,
+                        None if args.quiet else lambda s: sys.stderr.write("    %s\n" % s))
+    except (OSError, EOFError, struct.error, IndexError, KeyError, ValueError, zlib.error, MemoryError) as e:
+        warn("cannot scan the heap dump %s: %s" % (path, e))
+    if sc is not None and not args.quiet:
+        sys.stderr.write("    all of it read in %.1f s (%d process%s)%s\n" % (
+            sc["scan"]["secs"], sc["scan"]["jobs"], "" if sc["scan"]["jobs"] == 1 else "es",
+            "" if not sc["partial"] else ": cut by --heap-seconds at %d%%" % (100 * sc["scan"]["walked"] // max(1, sc["scan"]["data"]))))
+    try:                            # in file order: the large values, the threads waiting on Hazelcast calls
+        h = read_hprof(path, time.time() + deadline_s, extra_seconds=deadline_s, oome_name=sc is None,
+                       lvx=sc.pop("_lvx", None) if sc is not None else None)
+    except (OSError, EOFError, struct.error, IndexError, zlib.error) as e:
+        warn("cannot read the heap dump %s: %s" % (path, e))
+    if sc is not None:
+        if h is None:
+            h = sc
+        else:                       # the whole dump's numbers, not those of a pass that --heap-seconds may cut
+            sc["detail_partial"] = bool(h.get("partial"))
+            if h.get("partial") and h.get("read"):
+                sc["detail_read"] = h["read"]
+            h.update(sc)
+    return h
+
+
 def export_dumps(text_files, heap_paths, members, lms, ctx, args, root):
     """Thread dumps (in the files that are neither diagnostics, member logs nor GC logs, and jstack-style ones inside
     member logs and console output) and heap dumps: when each was taken, whose it is, and the quick look at it.
@@ -14003,32 +14096,27 @@ def export_dumps(text_files, heap_paths, members, lms, ctx, args, root):
         size = os.path.getsize(path)
         if not args.quiet:
             sys.stderr.write("  [heap dump] %s, %s\n" % (rel(path), human_size(size)))
-        h = None
-        if deadline_s and deadline_s > 0:
-            sc = None
-            try:                            # the whole dump by address (a plain .hprof): histogram, stacks, registries
-                sc = hprof_scan(path, deadline_s, getattr(args, "heap_jobs", None), warn,
-                                max(1, getattr(args, "heap_exact_minutes", 60)) if getattr(args, "heap_exact", True) else None,
-                                None if args.quiet else lambda s: sys.stderr.write("    %s\n" % s))
-            except (OSError, EOFError, struct.error, IndexError, KeyError, ValueError, zlib.error, MemoryError) as e:
-                warn("cannot scan the heap dump %s: %s" % (path, e))
-            if sc is not None and not args.quiet:
-                sys.stderr.write("    all of it read in %.1f s (%d process%s)%s\n" % (
-                    sc["scan"]["secs"], sc["scan"]["jobs"], "" if sc["scan"]["jobs"] == 1 else "es",
-                    "" if not sc["partial"] else ": cut by --heap-seconds at %d%%" % (100 * sc["scan"]["walked"] // max(1, sc["scan"]["data"]))))
-            try:                            # in file order: the large values, the threads waiting on Hazelcast calls
-                h = read_hprof(path, time.time() + deadline_s, extra_seconds=deadline_s, oome_name=sc is None,
-                               lvx=sc.pop("_lvx", None) if sc is not None else None)
-            except (OSError, EOFError, struct.error, IndexError, zlib.error) as e:
-                warn("cannot read the heap dump %s: %s" % (path, e))
-            if sc is not None:
-                if h is None:
-                    h = sc
-                else:                       # the whole dump's numbers, not those of a pass that --heap-seconds may cut
-                    sc["detail_partial"] = bool(h.get("partial"))
-                    if h.get("partial") and h.get("read"):
-                        sc["detail_read"] = h["read"]
-                    h.update(sc)
+        src, tmpd, nogz = path, None, None
+        if deadline_s and deadline_s > 0 and hprof_packed(path):    # a .gz is read in order only: unpack it for the rest
+            where = getattr(args, "heap_unpack", None)
+            if where == "no":
+                nogz = "the dump is gzip-compressed and --heap-unpack no keeps it so (the exact pass reads a plain .hprof: gunzip it)"
+            else:
+                tmpd, src, why = hprof_unpack(path, where or args.output_dir or ".", None if args.quiet else lambda s: sys.stderr.write("    %s\n" % s))
+                if tmpd is None:
+                    src = path
+                    nogz = "the dump is gzip-compressed and %s (the exact pass reads a plain .hprof: gunzip it, or give --heap-unpack a folder with room)" % why
+                    warn("heap dump %s: %s" % (rel(path), nogz))
+        try:
+            h = read_heap_dump(src, deadline_s, args, warn)
+        finally:
+            if tmpd:
+                shutil.rmtree(tmpd, ignore_errors=True)
+        if nogz and h is not None and not h.get("noexact"):
+            h["noexact"] = nogz
+        lv = (h or {}).get("lv") or {}
+        if h and h.get("noexact") and lv.get("alert"):     # the large values' alert says why live or garbage is not known
+            lv["alert"] = lv["alert"].replace("(the exact pass did not run)", "(the exact pass did not run: %s)" % h["noexact"].split(" (")[0])
         if h is None:
             hd = hprof_header(path)
             if hd is None:
@@ -14144,6 +14232,10 @@ def build_arg_parser():
                          "their retained size, as Eclipse MAT has it; and what each map, connection and SQL cursor keeps alive: "
                          "several more readings of the dump, and about 4 bytes of memory per object)")
     ap.add_argument("--heap-exact", dest="heap_exact", action="store_true", help=argparse.SUPPRESS)     # the default since 2.26.0
+    ap.add_argument("--heap-unpack", metavar="DIR|no", default=None,
+                    help="where a gzipped heap dump (.hprof.gz, jcmd GC.heap_dump -gz) is unpacked for the whole-dump reading "
+                         "and its exact pass, which read a plain .hprof (default: the output folder; deleted when done; skipped "
+                         "when the disk would keep less than 2 GB free); 'no': read the .gz in file order only")
     ap.add_argument("--heap-exact-minutes", type=int, default=60, metavar="N",
                     help="at most N minutes per dump for the exact figures (default 60); past it, the estimate")
     ap.add_argument("--value", metavar="ID[@OFFSET]",
@@ -23252,7 +23344,8 @@ function lvHeapCard(host, d, rerender) {
   const live0 = lvLive(g0);
   const kc = kpi(kp, "Copies of one value", g0 ? fmtInt(g0.same) : "0", !g0 ? "no byte[] of " + fmtBytes(lv.min) + " or more" :
     fmtBytes(g0.len) + " each · " + (g0.dsame && !live0 ? "all garbage now: " + fmtBytes(g0.same * g0.len) + " that the next collection frees" :
-      fmtBytes(live0 * g0.len) + " (" + pct(live0 * g0.len) + ofh + ")" + (g0.dsame ? " · and " + fmtInt(g0.dsame) + " garbage" : "")) +
+      (g0.dsame ? fmtInt(live0) + " live: " : "") + fmtBytes(live0 * g0.len) + " (" + pct(live0 * g0.len) + ofh + ")" +
+      (g0.dsame ? " · and " + fmtInt(g0.dsame) + " garbage that the next collection frees" : lv.exact ? " · all live: a collection does not free them" : " · live or garbage not known (no exact pass)")) +
     (g0.times ? " · " + lvTimes(g0.times) : "") + (lvAsked(g0) ? " · " + lvAsked(g0) : "") + (lvFwd(g0) ? " · " + lvFwd(g0) : "") +
     (g0.maps ? " · " + lvMaps(g0) : "") + (g0.data ? " · " + lvData(g0.data) : ""));
   if (g0 && g0.same >= thr[0] && g0.same * g0.len >= thr[1]) { kc.classList.add("alert"); kc.querySelector(".kpi-value").classList.add("bad"); }
@@ -23292,7 +23385,9 @@ function lvHeapCard(host, d, rerender) {
   };
   table("Values of the same size", "byte[] of " + fmtBytes(lv.min) + " and more, grouped by length; copies are compared at their start, middle and end (or by a checksum of all their bytes in a .gz dump)",
     [["Size", 1], ["Copies", 1], ["Same content", 1], ["Total", 1], ["Of the dump", 1], ["What it is"], ["Stored in"], ["Where"], ["Asked for"]], lv.groups,
-    g => [[fmtBytes(g.len), fmtInt(g.len) + " bytes"], [fmtInt(g.n) + (g.dead ? " (" + fmtInt(g.dead) + " garbage)" : ""), g.dead ? fmtInt(g.dead) + " of them unreachable from the GC roots: the next collection frees them" : ""],
+    g => [[fmtBytes(g.len), fmtInt(g.len) + " bytes"], [fmtInt(g.n) + (g.dead ? " (" + (g.dead >= g.n ? "all" : fmtInt(g.dead)) + " garbage)" : lv.exact ? " (all live)" : ""),
+      g.dead ? fmtInt(g.dead) + " of them unreachable from the GC roots: the next collection frees them" + (g.dead < g.n ? "; " + fmtInt(g.n - g.dead) + " live" : "") :
+        lv.exact ? "all reachable from the GC roots: a collection does not free them" : "live or garbage: the exact pass tells (it did not run)"],
       [g.n === 1 ? "–" : g.same === g.n ? "all" : fmtInt(g.same) + " of " + fmtInt(g.n),
         g.cmp === "checksum" ? "a checksum of all their bytes" : "compared at their start, middle and end (4 KB each)", g.same >= thr[0] && g.same * g.len >= thr[1] ? "lvl-E" : null],
       [fmtBytes(g.bytes)], [pctd(g.bytes), "of all the objects in the dump, garbage included"], [[lvData(g.data), g.names && g.names.length && !(g.data && g.data.cls === g.names[0]) ? "names in it: " + g.names.join(", ") : "", g.text && !g.data ? "“" + trimText(g.text, 90) + "”" : ""].filter(x => x).join(" · ") || "–",

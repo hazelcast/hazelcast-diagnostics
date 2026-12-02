@@ -210,6 +210,10 @@ jcmd <pid> GC.heap_dump /var/log/hazelcast/heap-$(date +%Y%m%d-%H%M%S).hprof
 `"name" daemon=false state=WAITING` line, then `at ...` lines). A file can hold several dumps.
 
 **Heap dumps** are HPROF files: `.hprof`, gzipped (`jcmd GC.heap_dump -gz=1`, or `.hprof.gz`), or with no extension.
+A gzipped one is unpacked first to a plain `.hprof` in the output folder (deleted when done), because reading the dump
+by address, and the exact pass, need one: it needs the room for the unpacked dump with 2 GB to spare. `--heap-unpack DIR`
+picks another folder; `--heap-unpack no`, or no room, reads the `.gz` in file order only: no exact figures then (which
+large values are garbage, what each map and connection keeps alive), and the report says why.
 
 **When** each was taken, in this order: the date line jstack, jcmd and `kill -3` print above the dump; the time
 written in the dump (`Thread.dump_to_file` and HPROF dumps have one, in UTC, moved to the members' time zone); a date
@@ -322,7 +326,8 @@ request. In Eclipse MAT all this means the dominator tree, then OQL query after 
 
 - **Values of the same size:** every `byte[]` of 64 KB or more, grouped by length, with how many have the same
   content (compared at their start, middle and end, 4 KB each; a checksum of all of it in a `.gz` dump), their total
-  and share of the heap, and how many are garbage (unreachable: the next collection frees them). What each one is, when
+  and share of the heap, and whether they are live or garbage (all live: the GC roots reach them; garbage: the next collection frees them;
+  not known with `--heap-estimate`, which skips the exact pass). What each one is, when
   it is Hazelcast's serialized form: Java Serializable and its class, Compact and its type name,
   IdentifiedDataSerializable's factory and class id, JSON, String (its start in the table, the first 1,000 bytes of
   its text on hover and when the row is open, with the length of all of it). **Stored in:** the map (cache, queue...) whose
@@ -577,6 +582,7 @@ OutOfMemoryError.
 | `--value ID[@OFFSET]` | Instead of a report: write one large value of a heap dump to `value-ID.bin` (and what is in it, for a String, JSON, `byte[]` or Java serialized object), with the input being the heap dump and the output folder the current one unless given. The Large values card gives the command for each value |
 | `--heap-estimate` | Estimate what the instances of the most numerous classes and the SQL cursors left open hold, from a sample, instead of working it out exactly over the whole object graph (the default: their retained size, and what each map, connection and SQL cursor keeps alive, at the cost of a few more readings of the dump and about 4 bytes of memory per object). Without the exact pass there is no per-map figure, and the large values do not say which map holds them or which are garbage. `--heap-exact`, the old switch, is still accepted and changes nothing |
 | `--heap-exact-minutes N` | At most N minutes per dump for the exact figures (default 60); past it, the estimate |
+| `--heap-unpack DIR\|no` | Where a gzipped heap dump is unpacked to a plain `.hprof` for the whole-dump reading and the exact pass (default: the output folder; deleted when done; skipped when the disk would keep less than 2 GB free). `no`: read the `.gz` in file order only |
 | `--colors N\|all` | How many members (or maps, operations, jobs...) a chart draws in their own colour before the rest share one grey (default 8). `all` gives each its own colour, even 20 members. The report can switch between this and all too |
 | `--open` | Open the report in a browser when it's done |
 | `-q`, `--quiet` | Don't print progress |
