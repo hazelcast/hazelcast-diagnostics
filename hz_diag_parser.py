@@ -144,7 +144,7 @@ hold, and what they take of the heap, estimated from a sample of their entries. 
 numerous classes hold on their own (estimated from a stratified random sample of each, followed reference by reference,
 with a 95% range and held to what the dump holds of each kind of object): the owner of the byte[], String and map nodes
 that a class histogram lists first: by default what they keep alive (their retained size, exact, over the whole object
-graph: a few more readings of the dump, 2 bytes of memory per object), with --heap-estimate a sample's estimate. After hprof_oome_check.py and
+graph: a few more readings of the dump, 4 bytes of memory per object), with --heap-estimate a sample's estimate. After hprof_oome_check.py and
 hprof_heap_check.py.
 
 CP objects kept: cp.<kind>.summary.live.count and .destroyed.count (semaphore, lock, countdownlatch, atomiclong,
@@ -165,14 +165,24 @@ with no CPU used in between (elapsed= and cpu=). In the logs: "Future.complete(O
 told apart by which came first (the response, then the thread's InterruptedException: the thread can stay stuck; the
 interrupt, then the response: harmless).
 
-Large values: in a heap dump, every byte[] of 64 KB or more is grouped by size and by content (compared at its start,
-middle and end; by a checksum of all of it in a .gz dump) and followed to what holds it: a client message's frame, a
-member Packet, a HeapData. A message is followed to the connection whose outbound queue holds it (NioOutboundPipeline
-writeQueue / priorityWriteQueue), the connection's type and address, its client (ClientEndpointImpl: name, version,
-uuid), its message type (the client protocol's, from its first frame: Map.Get response...) and correlation ids, and the
-requests of that connection still in the heap (their message task: data structure name and key). Many copies of one
-large value (10 or more, 64 MB or more in all) or a connection with 64 MB or more queued come first, in red: what
-Eclipse MAT shows with its dominator tree and OQL, with the object addresses to open there.
+Large values and connections: in a heap dump, every byte[] of 64 KB or more is grouped by size and by content (compared
+at its start, middle and end; by a checksum of all of it in a .gz dump) and followed to where it is: a client message's
+frame in a connection's outbound queue (NioOutboundPipeline writeQueue / priorityWriteQueue), being written (the
+encoder's message) or read (ClientMessageReader, PacketIOHelper), kept by a client call (ClientInvocationFuture), a
+message task's request, a connection's buffer, a member Packet, a HeapData; with the exact pass, the data structure
+whose storage holds it and whether it is garbage. A response is matched with the request it answers (the client call's,
+or the message task with its correlation id), which names the data structure. Each connection: its buffers (the
+ByteBuffers of its pipelines and their handlers: hazelcast.socket.*.buffer.size, on the heap unless
+hazelcast.socket.buffer.direct), what it reads, writes and has queued, its type and address, its client
+(ClientEndpointImpl: name, version, uuid), the requests still in the heap, and what its pipelines keep alive on their own
+(exact). Many live copies of one large value (10 or more, 64 MB or more in all), a connection with 64 MB or more to
+send, or connections' buffers taking a fifth of the heap (256 MB or more) come first, in red: what Eclipse MAT shows
+with its dominator tree and OQL, with the object addresses to open there. The value itself stays out of the report:
+the page reads it from the dump file chosen, on that computer, or --value ID@OFFSET writes it to a file.
+
+Maps and other data structures: with the exact pass, what each map, cache, replicated map, multimap, queue, list, set and
+ringbuffer keeps alive on a member (its record stores and its container are one owner: what the GC roots reach only
+through them), with its entries and its large values.
 
 Outbound write queues: tcp.connection.out.writeQueuePendingBytes (and priorityWriteQueuePendingBytes, writeQueueSize) per
 connection: what a member has not written to a connection yet. They stay near 0; a connection whose pending bytes reach
@@ -220,7 +230,7 @@ import tempfile
 import time
 import zlib
 
-__version__ = "2.26.0"
+__version__ = "2.27.3"
 
 # --------------------------------------------------------------------------- line formats
 # "27-10-2026 15:21:16 1793114476412 Name[..."   (the epoch millis are optional)
@@ -7536,10 +7546,11 @@ def hprof_class_name(raw):
     return raw.replace("/", ".") + "[]" * dims
 
 
-def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True):
+def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True, lvx=None):
     """The quick look at a heap dump (see above). deadline: time.time() past which the histogram stops (partial).
     extra_seconds: how long the extra passes for the Hazelcast waits may take (default: as long as the first pass had).
-    oome_name: read the name of the thread that hit the OutOfMemoryError too (extra passes; hprof_scan has it already)."""
+    oome_name: read the name of the thread that hit the OutOfMemoryError too (extra passes; hprof_scan has it already).
+    lvx: what hprof_scan's exact pass found for the large values (who holds each, what is garbage)."""
     started = time.time()
     h = hprof_header(path)
     if h is None:
@@ -7564,7 +7575,7 @@ def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True):
     hm = HprofModel(IDS, strings, classes, cdump)   # the Hazelcast waits: stacks, roots, the objects worth reading
     want, troots, jf_o, jf_t, jf_f = hm.want, hm.troots, hm.jf_o, hm.jf_t, hm.jf_f
     lvm = hm.lv = HprofLarge(hm)                    # the large values: big byte[], outbound queues, messages
-    gzc = None                                      # a large byte[] read through in a .gz dump: [id, length, checksum, start]
+    gzc = None                                      # a large byte[] read through in a .gz dump: [id, length, checksum, first bytes, offset]
     sw, pend, ring_id, ring_len, ring_b, ri, ring_on = lvm.small_want, lvm.pend, lvm.ring_id, lvm.ring_len, lvm.ring_b, 0, False
     nrec = 0
     aif_frames = None
@@ -7577,6 +7588,7 @@ def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True):
     CH = 4 * 1024 * 1024
     with hprof_open(path) as f:
         seekable = not isinstance(f, gzip.GzipFile)
+        lvm.gz = not seekable
         f.read(len(fmt) + 1 + 12)
         while True:
             head = f.read(9)
@@ -7695,9 +7707,9 @@ def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True):
                                     f.seek(here)
                                     lvm.add_big(oid, ne, crc, base, vh)
                                 elif end <= n:              # a .gz dump reads it all anyway: a checksum of all of it
-                                    lvm.add_big(oid, ne, zlib.crc32(b[q:end]), -1, vh)
+                                    lvm.add_big(oid, ne, zlib.crc32(b[q:end]), f.tell() - (n - q), vh)
                                 else:
-                                    gzc = [oid, ne, zlib.crc32(b[q:n]), vh]
+                                    gzc = [oid, ne, zlib.crc32(b[q:n]), vh, f.tell() - (n - q)]
                             else:
                                 if len(lvm.t_id) < LV_TRACK_CAP:
                                     lvm.t_id.append(oid)
@@ -7718,7 +7730,7 @@ def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True):
                             big.append((ne, cid, ne, oid))
                         end = p + 1 + S_oarr.size + ne * IDS
                         if want and oid in want:
-                            hm.take_array(oid, 2, b"")
+                            hm.take_array(oid, 2, b[p + 1 + S_oarr.size:min(end, n)])
                     elif sub == 0x20:                       # CLASS: id, stack, super, loader, signers, domain, 2 reserved, size...
                         if n - p < 65536 and rem > 0:       # (variable length: have it all in the buffer)
                             data = f.read(min(CH, rem))
@@ -7789,7 +7801,7 @@ def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True):
                                     gzc[2] = zlib.crc32(chunk, gzc[2])
                                 skip -= len(chunk)
                         if gzc is not None:
-                            lvm.add_big(gzc[0], gzc[1], gzc[2], -1, gzc[3])
+                            lvm.add_big(gzc[0], gzc[1], gzc[2], gzc[4], gzc[3])
                             gzc = None
                         b, p, n = b"", 0, 0
                     nrec += 1
@@ -7861,7 +7873,8 @@ def read_hprof(path, deadline=None, extra_seconds=None, oome_name=True):
     lva = None
     if lvm.active():                            # the large values: groups, holders, outbound queues
         try:
-            lva = LvAnalysis(hm, lvm, partial)
+            lva = LvAnalysis(hm, lvm, partial, lvx)
+            lva.epoch = ts
         except (struct.error, IndexError, KeyError, TypeError, ValueError) as e:
             warn("cannot work out the large values in %s: %s" % (path, e))
     extra = [lva.need] if lva is not None else []
@@ -8118,6 +8131,8 @@ class HprofModel(object):
             self.want.discard(oid)
             self.keep(oid, cid, data)
         if kind == "fut":
+            if self.lv is not None and self.passes == 1:    # a client call's response (the large values)
+                self.lv.take_fut(oid, cid, data)
             if oid in self.held or (not self.heldready and len(self.futs) < HZW_FUTURES_CAP):
                 self.futs.add(oid)
                 self.keep(oid, cid, data)
@@ -8132,6 +8147,14 @@ class HprofModel(object):
         self.want.discard(oid)
         if oid not in self.obj:
             self.obj[oid] = (-ty, data[:HZW_ARRAY_CAP])
+
+    def elems(self, oid):
+        """The ids in a kept object array (the first HZW_ARRAY_CAP bytes of it), () when it was not kept."""
+        o = self.obj.get(oid) if oid else None
+        if o is None or o[0] != -2:
+            return ()
+        n = len(o[1]) // self.ids
+        return struct.unpack_from(">%d%s" % (n, "Q" if self.ids == 8 else "I"), o[1], 0) if n else ()
 
     def string(self, oid):
         """A java.lang.String's text, None when it was not read."""
@@ -8236,7 +8259,7 @@ def hprof_fetch(path, hm, deadline):
                     oid, _s, ne, _c = S_oarr.unpack_from(b, p + 1)
                     end = p + 1 + S_oarr.size + ne * IDS
                     if oid in want:
-                        hm.take_array(oid, 2, b"")
+                        hm.take_array(oid, 2, b[p + 1 + S_oarr.size:min(end, n)])
                 elif sub == 0x20:
                     if n - p < 65536 and rem > 0:
                         data = f.read(min(CH, rem))
@@ -8270,6 +8293,148 @@ def hprof_fetch(path, hm, deadline):
             if not want:
                 break
     return True
+
+
+def hprof_value(path, oid, at=None):
+    """A primitive array of a heap dump by its id: (element type, its elements as bytes), None when it is not there. at:
+    where its elements start in the dump, unpacked (the report gives it): read there when the record just before is that
+    array's, else the dump is read from the start until it comes by."""
+    h = hprof_header(path)
+    if h is None:
+        return None
+    fmt, IDS = h[0], h[1]
+    idc = "Q" if IDS == 8 else "I"
+    S_rec = struct.Struct(">BII")
+    S_inst = struct.Struct(">" + idc + "I" + idc + "I")
+    S_oarr = struct.Struct(">" + idc + "II" + idc)
+    S_parr = struct.Struct(">" + idc + "IIB")
+    S_u2 = struct.Struct(">H")
+    root_size = {0xFF: IDS, 0x01: 2 * IDS, 0x02: IDS + 8, 0x03: IDS + 8, 0x04: IDS + 4, 0x05: IDS, 0x06: IDS + 4, 0x07: IDS, 0x08: IDS + 8}
+    CH = 4 * 1024 * 1024
+    head = 1 + S_parr.size
+    with hprof_open(path) as f:
+        seekable = not isinstance(f, gzip.GzipFile)
+        if at is not None and at >= head:       # where the report found it (a .gz dump: read up to there)
+            f.seek(at - head)
+            b = f.read(head)
+            if len(b) == head and b[0] == 0x23:
+                xid, _s, ne, ty = S_parr.unpack_from(b, 1)
+                if xid == oid:
+                    data = f.read(ne * HPROF_TYPES.get(ty, 1))
+                    return (ty, data) if len(data) == ne * HPROF_TYPES.get(ty, 1) else None
+            f.seek(0)
+        f.read(len(fmt) + 1 + 12)
+        while True:
+            hd = f.read(9)
+            if len(hd) < 9:
+                return None
+            tag, _t, ln = S_rec.unpack(hd)
+            if tag not in (0x0C, 0x1C):
+                hprof_skip(f, ln, seekable, CH)
+                continue
+            rem = ln
+            b = f.read(min(CH, rem))
+            rem -= len(b)
+            p, n = 0, len(b)
+            while True:
+                if n - p < 65536 and rem > 0:
+                    data = f.read(min(CH, rem))
+                    rem -= len(data)
+                    b = b[p:] + data
+                    p, n = 0, len(b)
+                if p >= n:
+                    break
+                sub = b[p]
+                if sub == 0x21:
+                    _o, _s, _c, nb = S_inst.unpack_from(b, p + 1)
+                    end = p + 1 + S_inst.size + nb
+                elif sub == 0x23:
+                    xid, _s, ne, ty = S_parr.unpack_from(b, p + 1)
+                    q = p + 1 + S_parr.size
+                    end = q + ne * HPROF_TYPES.get(ty, 1)
+                    if xid == oid:
+                        data = b[q:min(end, n)]
+                        if end > n:
+                            data += f.read(end - n)
+                        return (ty, data) if len(data) == end - q else None
+                elif sub == 0x22:
+                    _o, _s, ne, _c = S_oarr.unpack_from(b, p + 1)
+                    end = p + 1 + S_oarr.size + ne * IDS
+                elif sub == 0x20:
+                    q = p + 1 + 7 * IDS + 8
+                    ncp = S_u2.unpack_from(b, q)[0]
+                    q += 2
+                    for _i in range(ncp):
+                        q += 3 + (HPROF_TYPES.get(b[q + 2], 0) or IDS)
+                    nst = S_u2.unpack_from(b, q)[0]
+                    q += 2
+                    for _i in range(nst):
+                        q += IDS + 1 + (HPROF_TYPES.get(b[q + IDS], 0) or IDS)
+                    end = q + 2 + S_u2.unpack_from(b, q)[0] * (IDS + 1)
+                elif sub in root_size:
+                    end = p + 1 + root_size[sub]
+                else:                                   # a sub-record not known (not HotSpot)
+                    return None
+                if end <= n:
+                    p = end
+                else:
+                    skip = end - n
+                    rem -= skip
+                    hprof_skip(f, skip, seekable, CH)
+                    b, p, n = b"", 0, 0
+
+
+def lv_inner(raw):
+    """What a serialized Hazelcast value holds (partition hash, serializer type id, then the payload; big-endian): (file
+    extension, the bytes, what it is) for a String, JSON, byte[] or Java serialized object, else None."""
+    if len(raw) < 12:
+        return None
+    t, n = struct.unpack_from(">ii", raw, 4)
+    if t in (-11, -130, -12) and 0 <= n and 12 + n <= len(raw):
+        return ({-11: ".txt", -130: ".json", -12: ".data.bin"}[t], raw[12:12 + n],
+                {-11: "a String", -130: "JSON (HazelcastJsonValue)", -12: "a byte[]"}[t] + " of %s bytes" % format(n, ","))
+    if t == -100:
+        gz = raw[8:10] == b"\x1f\x8b"
+        return (".ser.gz" if gz else ".ser", raw[8:], "a Java serialized object" + (" (gzip)" if gz else ""))
+    return None
+
+
+def value_main(args):
+    """--value ID[@OFFSET] DUMP [FOLDER]: a large value of the report (a byte[] of the heap dump), written to
+    FOLDER/value-ID.bin as the heap holds it and, when it is a serialized String, JSON, byte[] or Java object, what is in
+    it next to it (FOLDER: the current folder by default)."""
+    m = re.match(r"^(0[xX][0-9a-fA-F]+|[0-9]+)(?:@([0-9]+))?$", args.value.strip())
+    if not m:
+        raise UsageError("--value takes the byte[]'s id as the report shows it, and where it is: e.g. --value 0x7f3a1b2c00@123456789")
+    oid, at = int(m.group(1), 0), int(m.group(2)) if m.group(2) else None
+    path = args.input_dir
+    if not os.path.isfile(path) or hprof_header(path) is None:
+        raise UsageError("not a heap dump (HPROF, or .gz): %s (--value reads one heap dump)" % path)
+    if not args.quiet:
+        sys.stderr.write("reading 0x%x from %s%s\n" % (oid, path, "" if at is not None else " (from the start: no @offset given)"))
+    got = hprof_value(path, oid, at)
+    if got is None:
+        raise UsageError("no array with the id 0x%x in %s" % (oid, path))
+    ty, raw = got
+    out = args.output_dir or "."
+    os.makedirs(out, exist_ok=True)
+    base = os.path.join(out, "value-0x%x" % oid)
+    with open(base + ".bin", "wb") as f:
+        f.write(raw)
+    print("wrote %s: %s bytes, a %s" % (base + ".bin", format(len(raw), ","), HPROF_PRIM.get(ty, "primitive array")))
+    if ty == 8:
+        d = lv_data(raw[:65536])
+        if d:
+            print("  a serialized Hazelcast value: " + d["type"] + (": " + d["cls"] if d.get("cls") else ""))
+        inner = lv_inner(raw)
+        if inner:
+            with open(base + inner[0], "wb") as f:
+                f.write(inner[1])
+            print("wrote %s: %s" % (base + inner[0], inner[2]))
+        t = lv_printable(raw[8:] if d else raw)
+        if t:
+            print("  it starts: " + t[:160])
+    return 0
 
 
 def hprof_more(path, hm, needs, deadline):
@@ -8557,6 +8722,10 @@ LV_TRACK_CAP = 4000000
 LV_BIG_CAP = 500000         # large byte[] kept at most
 LV_SAMPLE = 4096            # bytes compared at the start, middle and end of a large byte[] (all of it in a .gz dump)
 LV_OBJ_CAP = 2000000        # messages, frames, queue nodes, connections... kept at most (about 100 bytes each)
+LV_BB_CAP = 2000000         # ByteBuffers kept at most (their array and capacity: 24 bytes each)
+LV_OP_CAP = 4000000         # operations, invocations and member futures kept at most (when each request was made)
+LV_ASKED = 5000             # responses per large value matched with the client requests that asked for them, at most
+LV_ASKED_CLIENTS = 50       # clients listed per large value
 LV_PEND_CAP = 1000000       # HeapData whose byte[] has not come by yet, kept at most
 LV_RING = 4096              # the last small byte[] seen (a power of 2): a message's header comes just before its Frame (or after)
 LV_FRAME_RAW = b"com/hazelcast/client/impl/protocol/ClientMessage$Frame"
@@ -8568,76 +8737,120 @@ LV_SINGLE = 1 << 20         # a byte[] this big is listed even with no other of 
 LV_QUEUES = 20
 LV_TASKS = 20
 LV_QUEUE_FIELDS = ("writeQueue", "priorityWriteQueue", "urgentWriteQueue")
+# a connection's pipelines: their handlers (decoders, encoders) hold its buffers and the message being read or written
+LV_HANDLER = "com.hazelcast.internal.networking.ChannelHandler"
+LV_INBOUND = "com.hazelcast.internal.networking.InboundHandler"
+LV_OUTBOUND = "com.hazelcast.internal.networking.OutboundHandler"
+LV_BUFFERS = frozenset(("java.nio.HeapByteBuffer", "java.nio.HeapByteBufferR", "java.nio.DirectByteBuffer", "java.nio.DirectByteBufferR"))
+LV_READERS = frozenset(("com.hazelcast.client.impl.protocol.ClientMessageReader", "com.hazelcast.internal.nio.PacketIOHelper",
+                        "com.hazelcast.nio.PacketIOHelper"))
+LV_CFUT = ("com.hazelcast.client.impl.spi.impl.ClientInvocationFuture", "com.hazelcast.client.spi.impl.ClientInvocationFuture")
+LV_MFUT = "com.hazelcast.spi.impl.operationservice.impl.InvocationFuture"
+LV_BUF_ALERT = 0.2              # the connections' buffers worth an alert: this share of the heap or more...
+LV_BUF_BYTES = 256 << 20        # ... and this much
+LV_CONNS = 30                   # connections listed (the most heap first)
+# the services whose requests name a data structure in their second frame (the client protocol's codecs)
+LV_NAMED = frozenset((1, 2, 3, 4, 5, 6, 13, 14, 15, 16, 17, 18, 19, 22, 23, 24, 25, 26, 28, 29, 36))
 # the client protocol's message types (service << 16 | method << 8 | kind: 0 request, 1 response, 2 and up events): service id
 # -> (name, its methods from id 1, "-" where not known), from the protocol definitions (hazelcast-client-protocol)
 HZ_PROTO = {
-    0: ("Client", "Authentication AuthenticationCustom AddClusterViewListener CreateProxy DestroyProxy AddPartitionLostListener "
-                  "RemovePartitionLostListener GetDistributedObjects AddDistributedObjectListener RemoveDistributedObjectListener Ping "
-                  "Statistics DeployClasses CreateProxies - - TriggerPartitionAssignment RemoveMigrationListener - FetchSchema - "
-                  "TpcAuthentication"),
-    1: ("Map", "Put Get Remove Replace ReplaceIfSame ContainsKey ContainsValue RemoveIfSame Delete Flush TryRemove TryPut PutTransient "
-               "PutIfAbsent Set Lock TryLock IsLocked Unlock AddInterceptor RemoveInterceptor AddEntryListenerToKeyWithPredicate "
-               "AddEntryListenerWithPredicate AddEntryListenerToKey AddEntryListener RemoveEntryListener AddPartitionLostListener "
-               "RemovePartitionLostListener GetEntryView Evict EvictAll LoadAll LoadGivenKeys KeySet GetAll Values EntrySet "
-               "KeySetWithPredicate ValuesWithPredicate EntriesWithPredicate AddIndex Size IsEmpty PutAll Clear ExecuteOnKey SubmitToKey "
-               "ExecuteOnAllKeys ExecuteWithPredicate ExecuteOnKeys ForceUnlock KeySetWithPagingPredicate ValuesWithPagingPredicate "
-               "EntriesWithPagingPredicate FetchKeys FetchEntries Aggregate AggregateWithPredicate Project ProjectWithPredicate "
-               "FetchNearCacheInvalidationMetadata RemoveAll AddNearCacheInvalidationListener FetchWithQuery EventJournalSubscribe "
-               "EventJournalRead SetTtl PutWithMaxIdle PutTransientWithMaxIdle PutIfAbsentWithMaxIdle SetWithMaxIdle ReplaceAll"),
-    2: ("MultiMap", "Put Get Remove KeySet Values EntrySet ContainsKey ContainsValue ContainsEntry Size Clear ValueCount "
-                    "AddEntryListenerToKey AddEntryListener RemoveEntryListener Lock TryLock IsLocked Unlock ForceUnlock RemoveEntry"),
-    3: ("Queue", "Offer Put Size Remove Poll Take Peek Iterator DrainTo DrainToMaxSize Contains ContainsAll CompareAndRemoveAll "
-                 "CompareAndRetainAll Clear AddAll AddListener RemoveListener RemainingCapacity"),
-    4: ("Topic", "Publish AddMessageListener RemoveMessageListener"),
-    5: ("List", "Size Contains ContainsAll Add Remove AddAll CompareAndRemoveAll CompareAndRetainAll Clear GetAll AddListener "
-                "RemoveListener IsEmpty AddAllWithIndex Get Set AddWithIndex RemoveWithIndex LastIndexOf IndexOf Sub Iterator"),
-    6: ("Set", "Size Contains ContainsAll Add Remove AddAll CompareAndRemoveAll CompareAndRetainAll Clear GetAll AddListener RemoveListener"),
+    0: ("Client", "Authentication AuthenticationCustom AddClusterViewListener CreateProxy DestroyProxy "
+                  "AddPartitionLostListener RemovePartitionLostListener GetDistributedObjects "
+                  "AddDistributedObjectListener RemoveDistributedObjectListener Ping Statistics DeployClasses "
+                  "CreateProxies LocalBackupListener TriggerPartitionAssignment AddMigrationListener "
+                  "RemoveMigrationListener SendSchema FetchSchema SendAllSchemas TpcAuthentication "
+                  "AddCPGroupViewListener"),
+    1: ("Map", "Put Get Remove Replace ReplaceIfSame ContainsKey ContainsValue RemoveIfSame Delete Flush "
+               "TryRemove TryPut PutTransient PutIfAbsent Set Lock TryLock IsLocked Unlock AddInterceptor "
+               "RemoveInterceptor AddEntryListenerToKeyWithPredicate AddEntryListenerWithPredicate "
+               "AddEntryListenerToKey AddEntryListener RemoveEntryListener AddPartitionLostListener "
+               "RemovePartitionLostListener GetEntryView Evict EvictAll LoadAll LoadGivenKeys KeySet GetAll "
+               "Values EntrySet KeySetWithPredicate ValuesWithPredicate EntriesWithPredicate AddIndex Size "
+               "IsEmpty PutAll Clear ExecuteOnKey SubmitToKey ExecuteOnAllKeys ExecuteWithPredicate "
+               "ExecuteOnKeys ForceUnlock KeySetWithPagingPredicate ValuesWithPagingPredicate "
+               "EntriesWithPagingPredicate FetchKeys FetchEntries Aggregate AggregateWithPredicate Project "
+               "ProjectWithPredicate FetchNearCacheInvalidationMetadata RemoveAll "
+               "AddNearCacheInvalidationListener FetchWithQuery EventJournalSubscribe EventJournalRead SetTtl "
+               "PutWithMaxIdle PutTransientWithMaxIdle PutIfAbsentWithMaxIdle SetWithMaxIdle ReplaceAll "
+               "PutAllWithMetadata"),
+    2: ("MultiMap", "Put Get Remove KeySet Values EntrySet ContainsKey ContainsValue ContainsEntry Size Clear "
+                    "ValueCount AddEntryListenerToKey AddEntryListener RemoveEntryListener Lock TryLock "
+                    "IsLocked Unlock ForceUnlock RemoveEntry Delete PutAll"),
+    3: ("Queue", "Offer Put Size Remove Poll Take Peek Iterator DrainTo DrainToMaxSize Contains ContainsAll "
+                 "CompareAndRemoveAll CompareAndRetainAll Clear AddAll AddListener RemoveListener "
+                 "RemainingCapacity IsEmpty"),
+    4: ("Topic", "Publish AddMessageListener RemoveMessageListener PublishAll"),
+    5: ("List", "Size Contains ContainsAll Add Remove AddAll CompareAndRemoveAll CompareAndRetainAll Clear "
+                "GetAll AddListener RemoveListener IsEmpty AddAllWithIndex Get Set AddWithIndex RemoveWithIndex "
+                "LastIndexOf IndexOf Sub Iterator ListIterator"),
+    6: ("Set", "Size Contains ContainsAll Add Remove AddAll CompareAndRemoveAll CompareAndRetainAll Clear "
+               "GetAll AddListener RemoveListener IsEmpty"),
     7: ("FencedLock", "Lock TryLock Unlock GetLockOwnership"),
-    8: ("ExecutorService", "Shutdown IsShutdown CancelOnPartition CancelOnMember SubmitToPartition SubmitToMember"),
-    9: ("AtomicLong", "Apply Alter AddAndGet CompareAndSet Get GetAndAdd"),
+    8: ("ExecutorService", "Shutdown IsShutdown CancelOnPartition CancelOnMember SubmitToPartition "
+                           "SubmitToMember"),
+    9: ("AtomicLong", "Apply Alter AddAndGet CompareAndSet Get GetAndAdd GetAndSet"),
     10: ("AtomicRef", "Apply CompareAndSet Contains Get Set"),
-    11: ("CountDownLatch", "TrySetCount Await CountDown GetCount"),
-    12: ("Semaphore", "Init Acquire Release Drain Change AvailablePermits"),
-    13: ("ReplicatedMap", "Put Size IsEmpty ContainsKey ContainsValue Get Remove PutAll Clear AddEntryListenerToKeyWithPredicate "
-                         "AddEntryListenerWithPredicate AddEntryListenerToKey AddEntryListener RemoveEntryListener KeySet Values EntrySet "
-                         "AddNearCacheEntryListener PutAllWithMetadata FetchEntryViews"),
-    14: ("TransactionalMap", "ContainsKey Get GetForUpdate Size IsEmpty Put Set PutIfAbsent Replace ReplaceIfSame Remove Delete "
-                             "RemoveIfSame KeySet KeySetWithPredicate Values ValuesWithPredicate ContainsValue"),
+    11: ("CountDownLatch", "TrySetCount Await CountDown GetCount GetRound"),
+    12: ("Semaphore", "Init Acquire Release Drain Change AvailablePermits GetSemaphoreType"),
+    13: ("ReplicatedMap", "Put Size IsEmpty ContainsKey ContainsValue Get Remove PutAll Clear "
+                          "AddEntryListenerToKeyWithPredicate AddEntryListenerWithPredicate "
+                          "AddEntryListenerToKey AddEntryListener RemoveEntryListener KeySet Values EntrySet "
+                          "AddNearCacheEntryListener PutAllWithMetadata FetchEntryViews EndEntryViewIteration"),
+    14: ("TransactionalMap", "ContainsKey Get GetForUpdate Size IsEmpty Put Set PutIfAbsent Replace "
+                             "ReplaceIfSame Remove Delete RemoveIfSame KeySet KeySetWithPredicate Values "
+                             "ValuesWithPredicate ContainsValue"),
     15: ("TransactionalMultiMap", "Put Get Remove RemoveEntry ValueCount Size"),
     16: ("TransactionalSet", "Add Remove Size"),
     17: ("TransactionalList", "Add Remove Size"),
     18: ("TransactionalQueue", "Offer Take Poll Peek Size"),
-    19: ("Cache", "AddEntryListener Clear RemoveAllKeys RemoveAll ContainsKey CreateConfig Destroy EntryProcessor GetAll GetAndRemove "
-                 "GetAndReplace GetConfig Get Iterate ListenerRegistration LoadAll ManagementConfig PutIfAbsent Put RemoveEntryListener "
-                 "RemoveInvalidationListener Remove Replace Size AddPartitionLostListener RemovePartitionLostListener PutAll "
-                 "IterateEntries AddNearCacheInvalidationListener FetchNearCacheInvalidationMetadata EventJournalSubscribe "
-                 "EventJournalRead SetExpiryPolicy"),
+    19: ("Cache", "AddEntryListener Clear RemoveAllKeys RemoveAll ContainsKey CreateConfig Destroy "
+                  "EntryProcessor GetAll GetAndRemove GetAndReplace GetConfig Get Iterate ListenerRegistration "
+                  "LoadAll ManagementConfig PutIfAbsent Put RemoveEntryListener RemoveInvalidationListener "
+                  "Remove Replace Size AddPartitionLostListener RemovePartitionLostListener PutAll "
+                  "IterateEntries AddNearCacheInvalidationListener FetchNearCacheInvalidationMetadata "
+                  "EventJournalSubscribe EventJournalRead SetExpiryPolicy"),
     20: ("XATransaction", "ClearRemote CollectTransactions Finalize Commit Create Prepare Rollback"),
     21: ("Transaction", "Commit Create Rollback"),
-    22: ("ContinuousQuery", "PublisherCreateWithValue PublisherCreate MadePublishable AddListener SetReadCursor"),
+    22: ("ContinuousQuery", "PublisherCreateWithValue PublisherCreate MadePublishable AddListener SetReadCursor "
+                            "DestroyCache"),
     23: ("Ringbuffer", "Size TailSequence HeadSequence Capacity RemainingCapacity Add ReadOne AddAll ReadMany"),
-    24: ("DurableExecutor", "Shutdown IsShutdown SubmitToPartition RetrieveResult DisposeResult"),
+    24: ("DurableExecutor", "Shutdown IsShutdown SubmitToPartition RetrieveResult DisposeResult "
+                            "RetrieveAndDisposeResult"),
     25: ("CardinalityEstimator", "Add Estimate"),
-    26: ("ScheduledExecutor", "Shutdown SubmitToPartition SubmitToMember GetAllScheduledFutures GetStatsFromPartition GetStatsFromMember "
-                             "GetDelayFromPartition GetDelayFromMember CancelFromPartition CancelFromMember IsCancelledFromPartition "
-                             "IsCancelledFromMember IsDoneFromPartition IsDoneFromMember GetResultFromPartition GetResultFromMember "
-                             "DisposeFromPartition DisposeFromMember"),
-    27: ("DynamicConfig", "AddMultiMapConfig AddRingbufferConfig AddCardinalityEstimatorConfig AddListConfig AddSetConfig "
-                         "AddReplicatedMapConfig AddTopicConfig AddExecutorConfig AddDurableExecutorConfig AddScheduledExecutorConfig "
-                         "AddQueueConfig AddMapConfig AddReliableTopicConfig AddCacheConfig AddFlakeIdGeneratorConfig AddPNCounterConfig "
-                         "AddDataConnectionConfig AddWanReplicationConfig AddUserCodeNamespaceConfig AddVectorCollectionConfig"),
+    26: ("ScheduledExecutor", "Shutdown SubmitToPartition SubmitToMember GetAllScheduledFutures "
+                              "GetStatsFromPartition GetStatsFromMember GetDelayFromPartition "
+                              "GetDelayFromMember CancelFromPartition CancelFromMember IsCancelledFromPartition "
+                              "IsCancelledFromMember IsDoneFromPartition IsDoneFromMember "
+                              "GetResultFromPartition GetResultFromMember DisposeFromPartition "
+                              "DisposeFromMember"),
+    27: ("DynamicConfig", "AddMultiMapConfig AddRingbufferConfig AddCardinalityEstimatorConfig AddListConfig "
+                          "AddSetConfig AddReplicatedMapConfig AddTopicConfig AddExecutorConfig "
+                          "AddDurableExecutorConfig AddScheduledExecutorConfig AddQueueConfig AddMapConfig "
+                          "AddReliableTopicConfig AddCacheConfig AddFlakeIdGeneratorConfig AddPNCounterConfig "
+                          "AddDataConnectionConfig AddWanReplicationConfig AddUserCodeNamespaceConfig "
+                          "AddVectorCollectionConfig"),
     28: ("FlakeIdGenerator", "NewIdBatch"),
     29: ("PNCounter", "Get Add GetConfiguredReplicaCount"),
     30: ("CPGroup", "CreateCPGroup DestroyCPObject"),
     31: ("CPSession", "CreateSession CloseSession HeartbeatSession GenerateThreadId"),
-    32: ("MC", ""),
-    33: ("Sql", "Execute_reserved - Close Execute Fetch"),
-    34: ("CPSubsystem", "AddMembershipListener RemoveMembershipListener AddGroupAvailabilityListener RemoveGroupAvailabilityListener - "
-                       "GetCPObjectInfos"),
+    32: ("MC", "ReadMetrics ChangeClusterState GetMapConfig UpdateMapConfig GetMemberConfig RunGc GetThreadDump "
+               "ShutdownMember PromoteLiteMember GetSystemProperties GetTimedMemberState MatchMCConfig "
+               "ApplyMCConfig GetClusterMetadata ShutdownCluster ChangeClusterVersion RunScript "
+               "RunConsoleCommand ChangeWanReplicationState ClearWanQueues AddWanBatchPublisherConfig "
+               "WanSyncMap CheckWanConsistency PollMCEvents GetCPMembers PromoteToCPMember RemoveCPMember "
+               "ResetCPSubsystem TriggerPartialStart TriggerForceStart TriggerHotRestartBackup "
+               "InterruptHotRestartBackup ResetQueueAgeStatistics ReloadConfig UpdateConfig ForceCloseCPSession "
+               "DemoteDataMember"),
+    33: ("Sql", "Execute_reserved Fetch_reserved Close Execute Fetch MappingDdl"),
+    34: ("CPSubsystem", "AddMembershipListener RemoveMembershipListener AddGroupAvailabilityListener "
+                        "RemoveGroupAvailabilityListener GetCPGroupIds GetCPObjectInfos"),
     35: ("CPMap", "Get Put Set Remove Delete CompareAndSet PutIfAbsent"),
-    36: ("VectorCollection", "- PutIfAbsent PutAll - Remove Set Delete SearchNearVector"),
+    36: ("VectorCollection", "Put PutIfAbsent PutAll Get Remove Set Delete SearchNearVector Optimize Clear Size"),
     253: ("Experimental", "PipelineSubmit"),
-    254: ("Jet", "- - - - - - - - - - - - - - - - - - AddJobStatusListener RemoveJobStatusListener"),
+    254: ("Jet", "SubmitJob TerminateJob GetJobStatus GetJobIds JoinSubmittedJob - GetJobSubmissionTime "
+                 "GetJobConfig ResumeJob ExportSnapshot GetJobSummaryList ExistsDistributedObject GetJobMetrics "
+                 "GetJobSuspensionCause GetJobAndSqlSummaryList IsJobUserCancelled UploadJobMetaData "
+                 "UploadJobMultipart AddJobStatusListener RemoveJobStatusListener UpdateJobConfig"),
 }
 HZ_PROTO_M = dict((k, (v[0], v[1].split())) for k, v in HZ_PROTO.items())
 # Hazelcast's serializer type ids (the second int of a serialized Data, after its partition hash)
@@ -8685,8 +8898,12 @@ def lv_kind(hm, cid):
         return "lv_clq"
     if cn in LV_ADDR_CLASSES:
         return "lv_addr"
+    if cn in LV_BUFFERS:                                        # a ByteBuffer: its array (a connection's buffer?)
+        return "lv_bbuf"
     if not cn.startswith("com.hazelcast."):
         return None
+    if cn in LV_READERS:                                        # what a connection is reading or writing, part done
+        return "lv_reader"
     if cn == "com.hazelcast.client.impl.protocol.ClientMessage$Frame":
         return "lv_frame"
     if cn == "com.hazelcast.client.impl.protocol.ClientMessage":
@@ -8696,8 +8913,16 @@ def lv_kind(hm, cid):
     if cn == "com.hazelcast.internal.serialization.impl.compact.Schema":
         return "lv_schema"
     lay = hm.layout(cid)
-    if "writeQueue" in lay:                                     # NioOutboundPipeline (and its older names)
+    if "writeQueue" in lay and ("channel" in lay or "handlers" in lay):   # NioOutboundPipeline (and its older names)
         return "lv_pipe"
+    if "receiveBuffer" in lay and "handlers" in lay:            # NioInboundPipeline
+        return "lv_ipipe"
+    if hm.is_sub(cid, LV_HANDLER):                              # a pipeline's decoders and encoders (their buffers)
+        return "lv_hand"
+    if "invocationTime" in lay and ("clientCallId" in lay or ("result" in lay and lay["result"][1] == 2)):   # an operation:
+        return "lv_op"                                          # its client's call id and uuid, its result (GetOperation)
+    if "firstInvocationTimeMillis" in lay or ("startTimeMillis" in lay and "clientMessage" in lay):  # a member's, a client's call
+        return "lv_inv"
     if cn.endswith(".Packet") and "payload" in lay:             # a member-to-member message
         return "lv_packet"
     if cn.endswith("$RequestParameters") and ".protocol.codec." in cn:
@@ -8715,9 +8940,10 @@ def lv_kind(hm, cid):
 
 class HprofLarge(object):
     """What read_hprof keeps of a heap dump for the large values: each large byte[] (id, length, a checksum of its content,
-    where it starts in the file), the first bytes of the first of each content, the lengths of the byte[] from 1 KB, the
-    messages, frames and queue nodes (compact), the queues, pipelines, channels, connections, endpoints and message tasks
-    (whole, in hm.obj), and which HeapData holds a large byte[]."""
+    where its bytes start in the dump, unpacked), the first bytes of the first of each content, the lengths of the byte[]
+    from 1 KB, the messages, frames, queue nodes, ByteBuffers and client calls' futures (compact), the queues, pipelines,
+    their handlers, channels, connections, endpoints and message tasks (whole, in hm.obj), and which HeapData holds a large
+    byte[]."""
 
     def __init__(self, hm):
         self.hm = hm
@@ -8736,6 +8962,16 @@ class HprofLarge(object):
         self.pend = {}                  # byte[] id not come by yet -> the HeapData holding it
         self.hdata = {}                 # large byte[] id -> the HeapData holding it
         self.kept = {}                  # kind -> the object ids kept whole (pipelines, queues, connections...)
+        self.bb_id, self.bb_hb, self.bb_cap = array.array(tc), array.array(tc), array.array("q")     # the ByteBuffers
+        self.bb_dir = array.array("b")  # 1: a direct buffer (its memory is outside the heap)
+        self.f_id, self.f_state, self.f_req = array.array(tc), array.array(tc), array.array(tc)     # client calls' futures
+        self.f_inv = array.array(tc)
+        self.f_cls = {}                 # class id -> 1: a client call's future (ClientInvocationFuture), 2: a member's, 0
+        self.mf_state, self.mf_inv = array.array(tc), array.array(tc)      # a member's invocation futures: response, call
+        self.op_id, self.op_res, self.op_time = array.array(tc), array.array(tc), array.array("q")   # operations: result, when,
+        self.op_cc, self.op_uuid = array.array("q"), array.array(tc)       # the client's correlation id and uuid (callerUuid)
+        self.inv_id, self.inv_op, self.inv_time = array.array(tc), array.array(tc), array.array("q")  # invocations: op, when
+        self.gz = False                 # a .gz dump: the large byte[] compared by a checksum of all their bytes
         self.n = 0
         self.capped = False
         self._offs = {}
@@ -8752,9 +8988,6 @@ class HprofLarge(object):
         """An instance of a kind we look at came by."""
         hm = self.hm
         S = hm.S_id
-        if self.n >= LV_OBJ_CAP:
-            self.capped = True
-            return
         if kind == "lv_hdata":                  # which HeapData holds a large byte[] (most hold small ones: not kept)
             o = self.offs(cid, ("payload",))[0]
             if o < 0:
@@ -8764,6 +8997,38 @@ class HprofLarge(object):
                 self.hdata[pay] = oid
             elif pay > oid and len(self.pend) < LV_PEND_CAP:   # most likely after it in the dump
                 self.pend[pay] = oid
+            return
+        if kind == "lv_op" or kind == "lv_inv":     # when a request was made (kept apart, up to LV_OP_CAP)
+            lay = self.hm.layout(cid)
+            if kind == "lv_op":                 # a client's request (clientCallId: its correlation id), or one with a result
+                r, t, cc, u = lay.get("result"), lay.get("invocationTime"), lay.get("clientCallId"), lay.get("callerUuid")
+                if t and t[1] == 11 and len(self.op_id) < LV_OP_CAP:
+                    res = S.unpack_from(data, r[0])[0] if r and r[1] == 2 else 0
+                    ccid = struct.unpack_from(">q", data, cc[0])[0] if cc and cc[1] == 11 else -1
+                    if res or ccid >= 0:
+                        self.op_id.append(oid)
+                        self.op_res.append(res)
+                        self.op_time.append(struct.unpack_from(">q", data, t[0])[0])
+                        self.op_cc.append(ccid)
+                        self.op_uuid.append(S.unpack_from(data, u[0])[0] if u and u[1] == 2 else 0)
+            else:
+                t = lay.get("firstInvocationTimeMillis") or lay.get("startTimeMillis")
+                o = lay.get("op")
+                if t and t[1] == 11 and len(self.inv_id) < LV_OP_CAP:
+                    self.inv_id.append(oid)
+                    self.inv_op.append(S.unpack_from(data, o[0])[0] if o and o[1] == 2 else 0)
+                    self.inv_time.append(struct.unpack_from(">q", data, t[0])[0])
+            return
+        if kind == "lv_bbuf":                   # its array (none when direct) and capacity: kept apart, up to LV_BB_CAP
+            o = self.offs(cid, ("hb", "capacity"))
+            if o[1] >= 0 and len(self.bb_id) < LV_BB_CAP:
+                self.bb_id.append(oid)
+                self.bb_hb.append(S.unpack_from(data, o[0])[0] if o[0] >= 0 else 0)
+                self.bb_cap.append(struct.unpack_from(">i", data, o[1])[0])
+                self.bb_dir.append(1 if "Direct" in self.hm.cname(cid) else 0)
+            return
+        if self.n >= LV_OBJ_CAP:
+            self.capped = True
             return
         self.n += 1
         if kind == "lv_node":
@@ -8785,6 +9050,28 @@ class HprofLarge(object):
         if oid not in hm.obj:                   # the rest is few: kept whole
             hm.obj[oid] = (cid, data)
         self.kept.setdefault(kind, []).append(oid)
+
+    def take_fut(self, oid, cid, data):
+        """A future came by: a client call's (ClientInvocationFuture) keeps its request and, once done, the response."""
+        ok = self.f_cls.get(cid)
+        if ok is None:
+            ok = self.f_cls[cid] = 1 if any(self.hm.is_sub(cid, c) for c in LV_CFUT) else 2 if self.hm.is_sub(cid, LV_MFUT) else 0
+        S = self.hm.S_id
+        if ok == 2:                             # a member's call: its response (a value) and the invocation (when)
+            o = self.offs(cid, ("state", "invocation"))
+            if o[0] >= 0 and o[1] >= 0 and len(self.mf_state) < LV_OP_CAP:
+                self.mf_state.append(S.unpack_from(data, o[0])[0])
+                self.mf_inv.append(S.unpack_from(data, o[1])[0])
+            return
+        if not ok or self.n >= LV_OBJ_CAP:
+            return
+        o = self.offs(cid, ("state", "request", "invocation"))
+        if o[0] >= 0:
+            self.n += 1
+            self.f_id.append(oid)
+            self.f_state.append(S.unpack_from(data, o[0])[0])
+            self.f_req.append(S.unpack_from(data, o[1])[0] if o[1] >= 0 else 0)
+            self.f_inv.append(S.unpack_from(data, o[2])[0] if o[2] >= 0 else 0)
 
     def take_frame(self, oid, cid, data, ri):
         """A message frame: its content, its next frame; its content's length and, for a message's first frame (flags
@@ -8860,7 +9147,7 @@ class HprofLarge(object):
             self.hdata[oid] = h
 
     def active(self):
-        return bool(self.b_id or self.kept.get("lv_pipe") or self.msg_id)
+        return bool(self.b_id or self.kept.get("lv_pipe") or self.kept.get("lv_ipipe") or self.msg_id)
 
 
 class LvIndex(object):
@@ -8888,9 +9175,22 @@ class LvIndex(object):
         return -1
 
 
-def lv_data(raw, schemas=None):
+LV_ROUTING = {"SINGLE_MEMBER": "unisocket", "ALL_MEMBERS": "smart", "MULTI_MEMBER": "multi-member"}
+
+
+def lv_normal_response(raw):
+    """Whether serialized bytes are a NormalResponse (IdentifiedDataSerializable, factory -1, class 0): a member's answer."""
+    return len(raw) >= 17 and struct.unpack_from(">i", raw, 4)[0] == -2 and raw[8] & 1 and struct.unpack_from(">ii", raw, 9) == (-1, 0)
+
+
+LV_IDS = {(-1, 0): "NormalResponse: a member's answer to another member's call (a Packet)",
+          (-1, 1): "Backup: a write sent to a backup replica (a Packet)"}
+
+
+def lv_data(raw, schemas=None, most=200):
     """What a serialized Hazelcast value (Data: partition hash, serializer type id, then the payload; big-endian) holds:
-    {'type': name, 'cls': a class or type name when the format says it, 'text': for a String or JSON}, or None."""
+    {'type': name, 'cls': a class or type name when the format says it, 'text': for a String or JSON (its first `most`
+    bytes), 'chars': the bytes of the whole text}, or None."""
     if len(raw) < 8:
         return None
     tid = struct.unpack_from(">i", raw, 4)[0]
@@ -8899,11 +9199,12 @@ def lv_data(raw, schemas=None):
     out = {"type": HZ_DATA_TYPES.get(tid) or ("a JDK type (Hazelcast's default serializer %d)" % tid if -54 <= tid <= -24 else
                                                "custom serializer, type id %d" % tid if tid > 0 else "serializer %d" % tid)}
 
-    def utf(at):                        # Hazelcast's writeString: the length in bytes, then UTF-8
+    def utf(at, most=200):              # Hazelcast's writeString: the length in bytes, then UTF-8
         if len(raw) >= at + 4:
             n = struct.unpack_from(">i", raw, at)[0]
             if 0 <= n and len(raw) >= at + 4 + min(n, 200):
-                return raw[at + 4:at + 4 + min(n, 200)].decode("utf-8", "replace") + ("…" if n > 200 else "")
+                k = min(n, most, len(raw) - at - 4)
+                return raw[at + 4:at + 4 + k].decode("utf-8", "replace") + ("…" if n > k else "")
         return None
     if tid == -100 and raw[8:12] == b"\xac\xed\x00\x05" and len(raw) > 16 and raw[12:14] == b"\x73\x72":
         n = struct.unpack_from(">H", raw, 14)[0]
@@ -8912,7 +9213,8 @@ def lv_data(raw, schemas=None):
         out["cls"] = utf(8)
     elif tid == -2 and len(raw) >= 17:
         if raw[8] & 1:
-            out["cls"] = "factory %d, class %d (IdentifiedDataSerializable)" % struct.unpack_from(">ii", raw, 9)
+            f_c = struct.unpack_from(">ii", raw, 9)
+            out["cls"] = LV_IDS.get(f_c) or "factory %d, class %d (IdentifiedDataSerializable)" % f_c
         else:
             out["cls"] = utf(9)
     elif tid == -1 and len(raw) >= 16:
@@ -8923,7 +9225,9 @@ def lv_data(raw, schemas=None):
     elif tid == -56:
         out["cls"] = utf(8)
     elif tid in (-11, -130):
-        out["text"] = utf(8)
+        out["text"] = utf(8, most)
+        if out["text"] is not None:
+            out["chars"] = struct.unpack_from(">i", raw, 8)[0]
     return out
 
 
@@ -8991,21 +9295,25 @@ def lv_sockaddr(hm, oid):
 
 
 class LvAnalysis(object):
-    """The large values of a heap dump after the first pass: their groups and holders, the outbound queues; need() says
-    what is still to read (names, addresses, headers), finish() what the report shows."""
+    """The large values of a heap dump after the first pass: their groups, where each copy is (a stored entry, a message
+    queued, being written or read, a client call's response, a connection's buffer), and the connections: their buffers
+    and the messages in them. need() says what is still to read (names, addresses, headers, the pipelines' handlers),
+    finish() what the report shows. lvx: what the exact pass found on a plain .hprof (hprof_scan): for each large byte[]
+    the data structure that holds it or that it is garbage, and what each pipeline keeps alive on its own."""
 
-    def __init__(self, hm, lvm, partial):
-        self.hm, self.lvm, self.partial = hm, lvm, partial
+    def __init__(self, hm, lvm, partial, lvx=None):
+        self.hm, self.lvm, self.partial, self.lvx = hm, lvm, partial, lvx or {}
         fr = LvIndex(lvm.fr_id)
         msgi = LvIndex(lvm.msg_id)
         nodes = LvIndex(lvm.nd_id)
         self.fr, self.msgi = fr, msgi
         # each message's frames: its bytes, its large byte[] (the walk of all of them is bounded)
-        self.big_msg = {}                       # large byte[] id -> the message (index) one of whose frames holds it
+        self.big_msgs = {}                      # large byte[] id -> the messages (indexes) whose frames hold it
+        self.msg_big = {}                       # message index -> the large byte[] its frames hold
         nm = len(lvm.msg_id)
         self.m_bytes = array.array("Q", [0]) * nm
         self.m_unknown = array.array("L", [0]) * nm
-        tlen = None                             # the byte[] from 1 KB: for a frame whose content came before it, further back
+        self.tlen = None                        # the byte[] from 1 KB, by id (made when first needed)
         budget = 50000000
         big, fr_len, fr_content, fr_next, fr_id = lvm.big, lvm.fr_len, lvm.fr_content, lvm.fr_next, lvm.fr_id
         for i in range(nm):
@@ -9016,22 +9324,23 @@ class LvAnalysis(object):
                 k = big.get(ct)
                 if k is not None:
                     self.m_bytes[i] += lvm.b_len[k]
-                    self.big_msg[ct] = i
+                    ms = self.big_msgs.setdefault(ct, [])
+                    if not ms or ms[-1] != i:
+                        ms.append(i)
+                        self.msg_big.setdefault(i, []).append(ct)
                 elif fr_len[j]:
                     self.m_bytes[i] += fr_len[j]
                 elif ct:
-                    if tlen is None:
-                        tlen = LvIndex(lvm.t_id)
-                    t = tlen.get(ct)
-                    if t >= 0:
-                        self.m_bytes[i] += lvm.t_len[t]
+                    n = self.arr_len(ct)
+                    if n is not None:
+                        self.m_bytes[i] += n
                     elif not first:
                         self.m_unknown[i] += 1
                 nx = fr_next[j]
                 j = fr.get(nx) if nx and nx != fr_id[j] else -1
                 first = False
         # the outbound queues: each pipeline's queues, walked from their head node
-        self.item_q = {}                        # queued item id -> pipeline index
+        self.item_q = {}                        # queued item id -> outbound pipeline index
         self.pipes = []
         for p in lvm.kept.get("lv_pipe", ()):
             q = {"id": p, "chan": hm.field(p, "channel") or 0, "items": [], "pri": 0, "walked": True}
@@ -9061,31 +9370,88 @@ class LvAnalysis(object):
             for it in q["items"]:
                 self.item_q[it] = len(self.pipes)
             self.pipes.append(q)
+        self.ipipes = [(p, hm.field(p, "channel") or 0) for p in lvm.kept.get("lv_ipipe", ())]
+        # the pipelines' handlers, by channel and direction (when a pipeline's array of them is not read)
+        self.hands = {}
+        for h in lvm.kept.get("lv_hand", ()):
+            o, ch = hm.obj.get(h), hm.field(h, "channel")
+            if o is None or not ch:
+                continue
+            inb = hm.is_sub(o[0], LV_INBOUND)
+            if inb or hm.is_sub(o[0], LV_OUTBOUND):
+                self.hands.setdefault((ch, inb), []).append(h)
+        self.bbi = LvIndex(lvm.bb_id)
+        self._rf, self._corr = {}, {}
         # connections, endpoints and message tasks, by channel / connection
-        self.conn_of_chan, self.ep_of_conn, self.tasks_of_conn = {}, {}, {}
+        self.conn_of_chan, self.ep_of_conn, self.tasks_of_conn, self.task_msg = {}, {}, {}, {}
         for c in lvm.kept.get("lv_conn", ()):
             ch = hm.field(c, "channel")
             if ch:
                 self.conn_of_chan[ch] = c
+        self.ep_by_uuid = {}
         for e in lvm.kept.get("lv_ep", ()):
             c = hm.field(e, "connection")
             if c:
                 self.ep_of_conn[c] = e
+            u = hm.field(e, "clientUuid")
+            if u:
+                self.ep_by_uuid[u] = e
         for t in lvm.kept.get("lv_task", ()):
             c = hm.field(t, "connection")
             if c:
                 self.tasks_of_conn.setdefault(c, []).append(t)
+            i = msgi.get(hm.field(t, "clientMessage") or 0)
+            if i >= 0:
+                self.task_msg.setdefault(i, t)
+        # the client calls of this JVM (a client): a done call's future keeps its response, every call its request
+        self.fut_resp, self.fut_req = {}, {}
+        for k in range(len(lvm.f_id)):
+            i = msgi.get(lvm.f_state[k]) if lvm.f_state[k] else -1
+            if i >= 0:
+                self.fut_resp.setdefault(i, k)
+            i = msgi.get(lvm.f_req[k]) if lvm.f_req[k] else -1
+            if i >= 0:
+                self.fut_req.setdefault(i, k)
+        self._pk_call, self._fwd = None, {}     # (fwd_ops)
+        self.carry = {}                         # a Packet's payload -> the length of the value it brings (fwd_ops)
         self.packet_of = {}                     # large byte[] id -> the Packet holding it
         for pk in lvm.kept.get("lv_packet", ()):
             pay = hm.field(pk, "payload")
             if pay in lvm.big:
                 self.packet_of[pay] = pk
-        self.in_frame = set(ct for ct in lvm.fr_content if ct in lvm.big)     # large byte[] a frame holds
-        # each pipeline's bytes and message types
-        self.mtype = {}                         # message index -> its header (type, correlation id, partition id)
         for qi, q in enumerate(self.pipes):
             self.queue_stats(qi, q)
-        self.pipes_order = sorted(range(len(self.pipes)), key=lambda k: (-self.pipes[k]["bytes"], -len(self.pipes[k]["items"])))
+        self._conns = None
+
+    def arr_len(self, b):
+        """A byte[]'s length when it is 1 KB or more (the walk keeps those), else None."""
+        lvm = self.lvm
+        k = lvm.big.get(b)
+        if k is not None:
+            return lvm.b_len[k]
+        if self.tlen is None:
+            self.tlen = LvIndex(lvm.t_id)
+        t = self.tlen.get(b)
+        return lvm.t_len[t] if t >= 0 else None
+
+    def refs(self, oid):
+        """[(field name, id)] of a kept instance's references that are not null."""
+        hm = self.hm
+        o = hm.obj.get(oid) if oid else None
+        if o is None or o[0] < 0:
+            return ()
+        offs = self._rf.get(o[0])
+        if offs is None:
+            offs = self._rf[o[0]] = [(nm, x[0]) for nm, x in hm.layout(o[0]).items() if x[1] == 2]
+        out, S = [], hm.S_id
+        for nm, off in offs:
+            try:
+                v = S.unpack_from(o[1], off)[0]
+            except struct.error:
+                continue
+            if v:
+                out.append((nm, v))
+        return out
 
     def header(self, i):
         """A message's header from its first frame: (message type, correlation id, partition id or None), None when not read."""
@@ -9104,8 +9470,388 @@ class LvAnalysis(object):
         part = struct.unpack_from("<i", raw, 12)[0] if (t & 0xFF) != 1 and len(raw) >= 16 else None
         return t, corr, part
 
-    def queue_stats(self, qi, q):
+    def name_frame(self, i):
+        """The content id of a request's second frame: the name of the data structure it is for (LV_NAMED services)."""
+        lvm = self.lvm
+        j = self.fr.get(lvm.msg_start[i])
+        if j < 0:
+            return 0
+        nx = lvm.fr_next[j]
+        j = self.fr.get(nx) if nx and nx != lvm.fr_id[j] else -1
+        return lvm.fr_content[j] if j >= 0 else 0
+
+    def req_times(self):
+        """For the HeapData that hold a large byte[]: [(when the request was made, ms; the operation, or 0)] of the
+        requests that answered with it: the operations whose result it is (GetOperation: invocationTime, the members'
+        cluster clock), the member calls whose future holds it (Invocation.firstInvocationTimeMillis). Once."""
+        t = getattr(self, "_times", None)
+        if t is not None:
+            return t
+        lvm, t = self.lvm, {}
+        targets = set(lvm.hdata.values())
+        ops = set()
+        for k in range(len(lvm.op_id)):
+            h = lvm.op_res[k]
+            if h in targets and lvm.op_time[k] > 0:
+                t.setdefault(h, []).append((lvm.op_time[k], lvm.op_id[k]))
+                ops.add(lvm.op_id[k])
+        want = {}
+        for k in range(len(lvm.mf_state)):
+            if lvm.mf_state[k] in targets:
+                want.setdefault(lvm.mf_inv[k], []).append(lvm.mf_state[k])
+        if want:
+            for k in range(len(lvm.inv_id)):
+                for h in want.get(lvm.inv_id[k], ()):
+                    if lvm.inv_time[k] > 0 and lvm.inv_op[k] not in ops:    # (a local call: its operation said it)
+                        t.setdefault(h, []).append((lvm.inv_time[k], lvm.inv_op[k]))
+        self._times = t
+        return t
+
+    def group_times(self, idx, mw=None, conns=None, fp=None):
+        """When the requests behind a group's copies of one content (fp) were made: (sorted times in ms, a few of their
+        operations). From the operations and calls still in the dump; for the responses still queued or being written, from
+        the message tasks of their requests (startTimeNanos, against the JVM's nanoTime at the dump: lvx["nano"]); the
+        larger count."""
+        lvm, tm, hm = self.lvm, self.req_times(), self.hm
+        out, ops, seen, by_task = [], [], set(), []
+        cinv = None
+        nano, ep = self.lvx.get("nano"), getattr(self, "epoch", None)
+        for k in idx:
+            if fp is not None and lvm.b_fp[k] != fp:
+                continue
+            b = lvm.b_id[k]
+            if nano and ep and mw is not None:
+                for i in self.big_msgs.get(b, ()):
+                    r = self.request_of(i, mw.get(i), conns)
+                    t = self.task_msg.get(r) if r >= 0 else None
+                    st = hm.field(t, "startTimeNanos") if t else None
+                    if st and ("t", t) not in seen:
+                        seen.add(("t", t))
+                        by_task.append(ep - (nano - st) / 1e6)
+            for when, op in tm.get(lvm.hdata.get(b), ()):
+                if op and op in seen:
+                    continue
+                seen.add(op)
+                out.append(when)
+                if op and len(ops) < 3:
+                    ops.append(op)
+            for i in self.big_msgs.get(b, ()):  # a client JVM: the calls whose future keeps the response
+                f = self.fut_resp.get(i)
+                if f is not None and lvm.f_inv[f]:
+                    if cinv is None:
+                        cinv = dict(zip(lvm.inv_id, lvm.inv_time))
+                    when = cinv.get(lvm.f_inv[f], 0)
+                    if when > 0 and ("f", f) not in seen:
+                        seen.add(("f", f))
+                        out.append(when)
+        if len(by_task) > len(out):
+            out = [int(x) for x in by_task]
+        out.sort()
+        return out, ops
+
+    def asked_prep(self, keep=False):
+        """For the largest groups, the responses that hold a copy of their most common content: {length: [(message index,
+        correlation id, message type)]}, and the client requests that may have asked for them: {correlation id: [operation
+        index]}, from the operations' clientCallId (a member copies the client's correlation id into the operation it runs
+        for it, with the client's uuid: callerUuid). keep: once (the answer at the end, when every header is read)."""
+        a = getattr(self, "_asked", None)
+        if a is not None:
+            return a
+        lvm, per, corrs = self.lvm, {}, set()
+        for ln, idx in self.groups()[:LV_GROUPS]:
+            fps = {}
+            for k in idx:
+                fps[lvm.b_fp[k]] = fps.get(lvm.b_fp[k], 0) + 1
+            fp = max(fps.items(), key=lambda x: x[1])[0]
+            rs, seen = [], set()
+            for k in idx:
+                if lvm.b_fp[k] != fp:
+                    continue
+                for i in self.big_msgs.get(lvm.b_id[k], ()):
+                    h = self.header(i)
+                    if h and (h[0] & 0xFF) == 1 and i not in seen and len(rs) < LV_ASKED:
+                        seen.add(i)
+                        rs.append((i, h[1], h[0]))
+            per[ln] = rs
+            corrs.update(c for _i, c, _t in rs)
+        cand = {}
+        if corrs:
+            for k, c in enumerate(lvm.op_cc):
+                if c in corrs:
+                    x = cand.setdefault(c, [])
+                    if len(x) < 64:
+                        x.append(k)
+        a = (per, cand)
+        if keep:
+            self._asked = a
+        return a
+
+    def op_by_res(self):
+        """The operations whose result is a HeapData that holds a large byte[]: {HeapData id: [operation index]} (once)."""
+        x = getattr(self, "_op_res", None)
+        if x is None:
+            x, targets = {}, set(self.lvm.hdata.values())
+            if targets:
+                for k, r in enumerate(self.lvm.op_res):
+                    if r in targets:
+                        x.setdefault(r, []).append(k)
+            self._op_res = x
+        return x
+
+    def op_pair(self, k):
+        """(data structure name, key bytes) an operation is for, None when it was not read."""
+        return self.op_pair_of(self.lvm.op_id[k])
+
+    def op_pair_of(self, op):
+        hm = self.hm
+        if op not in hm.obj:
+            return None
+        ko = hm.obj.get(hm.field(hm.field(op, "dataKey"), "payload") or 0)
+        return hm.string(hm.field(op, "name")), (ko[1] if ko is not None and ko[0] == -8 else None)
+
+    def fwd_ops(self, ln, fp):
+        """The answers this member got from the member that owns a value, for the requests it forwarded there (a client asked
+        this member for a key it does not own): the Packets whose payload is a NormalResponse that carries the value (its
+        first bytes compared: the first LV_SAMPLE of each are kept), and the calls they answered when those are still in
+        the dump (the Packet is the state of the call's InvocationFuture: its Invocation, operation and start):
+        [(operation id or 0, when the call was made in ms or 0, Packet id)]."""
+        lvm = self.lvm
+        if self._pk_call is None:               # once: packet -> (operation, when) of the call it answered
+            self._pk_call = {}
+            if self.packet_of and lvm.mf_state:
+                pks = set(self.packet_of.values())
+                inv = {}
+                for k in range(len(lvm.mf_state)):
+                    if lvm.mf_state[k] in pks:
+                        inv[lvm.mf_inv[k]] = lvm.mf_state[k]
+                if inv:
+                    for k in range(len(lvm.inv_id)):
+                        pk = inv.get(lvm.inv_id[k])
+                        if pk and lvm.inv_op[k]:
+                            self._pk_call[pk] = (lvm.inv_op[k], lvm.inv_time[k])
+        out = self._fwd.get((ln, fp))
+        if out is None:
+            out = self._fwd[(ln, fp)] = []
+            H = lvm.heads.get((ln, fp))
+            if H and self.packet_of:
+                m = min(len(H), 1024)
+                for b, pk in self.packet_of.items():
+                    k = lvm.big.get(b)
+                    d = lvm.b_len[k] - ln if k is not None else 0
+                    if 0 < d <= 64:
+                        P = lvm.heads.get((lvm.b_len[k], lvm.b_fp[k]))
+                        if P and len(P) >= 17 and P[d:d + m] == H[:m] and lv_normal_response(P):
+                            op, when = self._pk_call.get(pk, (0, 0))
+                            out.append((op, when, pk))
+                            self.carry[b] = ln
+        return out
+
+    def pk_from(self, pk):
+        """The member a Packet came from (the remote address of the connection it was read from), None when not known."""
+        hm = self.hm
+        cn = hm.field(pk, "conn")
+        if not cn or cn not in hm.obj:
+            return None
+        return lv_sockaddr(hm, hm.field(cn, "remoteAddress")) or lv_sockaddr(hm, hm.field(hm.field(cn, "channel"), "remoteAddress"))
+
+    def ep_mode(self, e):
+        """How a client sends its requests (ClientEndpointImpl.routingMode, 5.5 and later): 'unisocket' (all of them to the
+        member it is connected to), 'smart' (each to the member that owns its key), 'multi-member', or None."""
+        hm = self.hm
+        rm = hm.field(e, "routingMode") if e else None
+        if not rm or rm not in hm.obj:
+            return None
+        nm = hm.string(hm.field(rm, "name"))
+        if nm is None:
+            o = hm.field(rm, "ordinal")
+            nm = ("SINGLE_MEMBER", "ALL_MEMBERS", "MULTI_MEMBER")[o] if isinstance(o, int) and 0 <= o < 3 else None
+        return LV_ROUTING.get(nm)
+
+    def task_corr(self, keep=False):
+        """The client requests this member works on or worked on (their message tasks, also garbage ones) by correlation id:
+        {correlation id: [task id]}. keep: once (the answer at the end, when every header is read)."""
+        t = getattr(self, "_tcorr", None)
+        if t is not None:
+            return t
+        t, hm = {}, self.hm
+        for tk in self.lvm.kept.get("lv_task", ()):
+            i = self.msgi.get(hm.field(tk, "clientMessage") or 0)
+            h = self.header(i) if i >= 0 else None
+            if h and (h[0] & 0xFF) == 0:
+                x = t.setdefault(h[1], [])
+                if len(x) < 64:
+                    x.append(tk)
+        if keep:
+            self._tcorr = t
+        return t
+
+    def task_view(self, tk):
+        """(client uuid id, (data structure name, key bytes) or None, when it was made, ms, or None) of a message task."""
+        hm = self.hm
+        e = hm.field(tk, "endpoint")
+        u = hm.field(e, "clientUuid") if e and e in hm.obj else None
+        pr = hm.field(tk, "parameters")
+        pair = None
+        if pr and pr in hm.obj:
+            nm = hm.string(hm.field(pr, "name"))
+            k = hm.field(pr, "key")
+            ko = hm.obj.get(hm.field(k, "payload") or 0) if k and k in hm.obj else None
+            if nm is not None:
+                pair = (nm, ko[1] if ko is not None and ko[0] == -8 else None)
+        st = hm.field(tk, "startTimeNanos")
+        nano, ep = self.lvx.get("nano"), getattr(self, "epoch", None)
+        when = ep - (nano - st) / 1e6 if st and nano and ep else None
+        return u or 0, pair, when
+
+    def asked(self, ln, idx, fp, mw, conns):
+        """Which client requests asked for a group's value (its most common content, fp): ({n (requests found), of
+        (responses holding a copy), amb (responses two clients' requests could have asked for), sure (requests known for
+        certain), call, map, key, clients: [[name, address, requests, uuid, routing mode]], nclients, fwd: {n (answers from
+        the member that owns the key), to: [[that member, answers]]} when the requests were forwarded}, [when each was
+        made, ms]).
+        Known for certain: the operations whose result is the value (a get run on this member), the calls the value came back
+        to from the member that owns it (fwd_ops), and the client of the connection a response is queued or written to. A
+        response that is garbage is matched by its correlation id with the requests of the same id still in the heap (the
+        operations' clientCallId, set for smart clients; the message tasks' requests, also garbage ones): every client
+        numbers its requests, so ids repeat across clients; such a match counts only for the data structure and key the
+        requests known for certain name (else the one most matches name, when that is so for half of the responses or
+        more) and only when one client's requests are left."""
         lvm, hm = self.lvm, self.hm
+        per, cand = self.asked_prep(True)
+        tcorr = self.task_corr(True)
+        rs = [r for r in per.get(ln, []) if r[0] not in self.fut_resp]     # (not this JVM's own calls: a client's)
+        res_of = set(lvm.hdata.get(lvm.b_id[k]) for k in idx if lvm.b_fp[k] == fp) - {None}
+        sure = []                               # (client uuid id, pair, when) of the requests known for certain
+        for r in res_of:
+            for k in self.op_by_res().get(r, ()):
+                sure.append((lvm.op_uuid[k], self.op_pair(k), lvm.op_time[k] if lvm.op_time[k] > 0 else None))
+        fwd, fwd_to = 0, {}                     # the answers from the member that owns the key (forwarded requests)
+        for op, when, pk in self.fwd_ops(ln, fp):
+            fwd += 1
+            src = self.pk_from(pk)
+            fwd_to[src] = fwd_to.get(src, 0) + 1
+            if op and op in hm.obj:
+                sure.append((hm.field(op, "callerUuid") or 0, self.op_pair_of(op), when if when > 0 else None))
+        if not rs and not sure and not fwd:
+            return None, []
+        conn_ep, views, any_cand = {}, [], False
+        for i, c, _t in rs:                     # each response: (its connection's client uuid or None, endpoint, requests)
+            vs = [(lvm.op_uuid[k], self.op_pair(k), lvm.op_time[k] if lvm.op_time[k] > 0 else None) for k in cand.get(c, ())]
+            vs += [self.task_view(tk) for tk in tcorr.get(c, ())]
+            any_cand = any_cand or bool(vs)
+            w = mw.get(i)
+            u = e = None
+            if w and w[1] >= 0 and w[0] in ("queued", "writing"):
+                if w[1] not in conn_ep:
+                    e_ = self.ep_of_conn.get(self.conn_of_chan.get(conns[w[1]]["chan"]))
+                    conn_ep[w[1]] = (hm.field(e_, "clientUuid") if e_ else None, e_)
+                u, e = conn_ep[w[1]]
+                if u:
+                    vs = [v for v in vs if v[0] == u]
+            views.append((u, e, vs))
+        pairs, certain = {}, True               # the data structure and key asked for
+        for _u, pr, _w in sure:
+            if pr:
+                pairs[pr] = pairs.get(pr, 0) + 1
+        for u, e, vs in views:
+            if e is not None:
+                for pr in set(v[1] for v in vs if v[1]):
+                    pairs[pr] = pairs.get(pr, 0) + 1
+        if not pairs:
+            certain = False
+            for u, e, vs in views:
+                if len(set((v[0], v[1]) for v in vs)) == 1 and vs[0][1]:
+                    pairs[vs[0][1]] = pairs.get(vs[0][1], 0) + 1
+        dom = max(pairs.items(), key=lambda x: x[1])[0] if pairs else None
+        if dom is not None and not certain:
+            cover = sum(1 for u, e, vs in views if any(v[1] == dom for v in vs))
+            if cover < max(2, len(views) / 2.0):
+                dom = None
+        by_r, t_r, amb = {}, [], 0              # the requests per client, by their responses
+        for u, e, vs in views:
+            if dom is not None:
+                vs = [v for v in vs if v[1] in (dom, None)] if e is not None else [v for v in vs if v[1] == dom]
+            if e is not None:                   # on a connection: its client for sure
+                who = u or ("ep", e)
+            else:
+                us = set(v[0] for v in vs)
+                if len(us) > 1:                 # requests of several clients have its correlation id
+                    amb += 1
+                if dom is None or len(us) != 1:
+                    continue
+                who = us.pop()
+            by_r[who] = by_r.get(who, 0) + 1
+            ws = [v[2] for v in vs if v[2] and v[0] == who]
+            if ws:
+                t_r.append(min(ws))
+        by_s, t_s = {}, []                      # the requests per client known for certain
+        for u, pr, when in sure:
+            if dom is None or pr in (dom, None):
+                by_s[u] = by_s.get(u, 0) + 1
+                if when:
+                    t_s.append(when)
+        by = dict((x, max(by_r.get(x, 0), by_s.get(x, 0))) for x in set(by_r) | set(by_s))
+        if sum(by_s.values()) >= len(rs):       # the requests known for certain cover the responses: no doubt left
+            amb = 0
+        t0 = rs[0][2] if rs else None
+        d_ = lv_data(dom[1]) if dom and dom[1] else None
+        out = {"n": sum(by.values()), "of": len(rs), "amb": amb, "sure": len(sure),
+               "call": hz_msg_name(t0 & ~0xFF).replace(" request", "") if t0 is not None else None,
+               "map": dom[0] if dom else None, "key": (d_.get("text") or d_["type"]) if d_ else None}
+        if fwd:                                 # forwarded: how many answers came back, from which members
+            out["fwd"] = {"n": fwd, "to": sorted(([a, n] for a, n in fwd_to.items()), key=lambda x: -x[1])[:4]}
+        if not by:
+            out["gone"] = bool(rs) and not any_cand and not sure     # none of their requests is in the heap any more
+            return out, []
+        clients = []
+        for x, n in sorted(by.items(), key=lambda x: -x[1])[:LV_ASKED_CLIENTS]:
+            e = x[1] if isinstance(x, tuple) else self.ep_by_uuid.get(x)
+            if e:
+                clients.append([hm.string(hm.field(e, "clientName")), lv_sockaddr(hm, hm.field(e, "socketAddress")), n,
+                                lv_uuid(hm, hm.field(e, "clientUuid")), self.ep_mode(e)])
+            else:
+                clients.append([None, None, n, lv_uuid(hm, x) if x else None, None])
+        out["clients"], out["nclients"] = clients, len(by)
+        return out, sorted(t_s if len(t_s) >= len(t_r) else t_r)
+
+    def request_of(self, i, w, conns):
+        """The request a response answers (message index), -1 when not known: its client call's (this JVM a client), or the
+        message task of its connection with the same correlation id (a member). w: where the response is."""
+        f = self.fut_resp.get(i)
+        if f is not None:
+            return self.msgi.get(self.lvm.f_req[f])
+        if not w or w[1] < 0:
+            return -1
+        cn = self.conn_of_chan.get(conns[w[1]]["chan"])
+        h = self.header(i)
+        if not cn or not h:
+            return -1
+        by = self._corr.get(cn)
+        if by is None:
+            by = self._corr[cn] = {}
+            for t in self.tasks_of_conn.get(cn, ()):
+                r = self.msgi.get(self.hm.field(t, "clientMessage") or 0)
+                hr = self.header(r) if r >= 0 else None
+                if hr:
+                    by[hr[1]] = r
+        return by.get(h[1], -1)
+
+    def req_name(self, i):
+        """The data structure a request is for (its second frame, UTF-8), None when not read or not such a request."""
+        h = self.header(i)
+        if not h or ((h[0] >> 16) & 0xFF) not in LV_NAMED:
+            return None
+        o = self.hm.obj.get(self.name_frame(i))
+        if o is None or o[0] != -8 or not 0 < len(o[1]) <= 1024:
+            return None
+        try:
+            s = o[1].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return s if s.isprintable() else None
+
+    def queue_stats(self, qi, q):
+        hm = self.hm
         nbytes, unknown, msgs, packets, pbytes, other = 0, 0, [], 0, 0, {}
         for it in q["items"]:
             i = self.msgi.get(it)
@@ -9117,21 +9863,200 @@ class LvAnalysis(object):
             c = hm.cls_of(it)
             if c is not None and c.endswith(".Packet"):
                 packets += 1
-                pay = hm.field(it, "payload") or 0
-                k = lvm.big.get(pay)
-                if k is not None:
-                    pbytes += lvm.b_len[k]
+                pbytes += self.arr_len(hm.field(it, "payload") or 0) or 0
                 continue
             other[c or "?"] = other.get(c or "?", 0) + 1
         q.update({"bytes": nbytes + pbytes, "unknown": unknown, "msgs": msgs, "packets": packets, "pbytes": pbytes, "other": other})
 
-    def focus(self):
-        """The pipelines, connections and messages the report names (the queues with the most bytes, the holders of the
-        largest groups)."""
-        return [self.pipes[k] for k in self.pipes_order[:LV_QUEUES] if self.pipes[k]["items"] or self.pipes[k]["bytes"]]
+    def pipe_parts(self, p, inbound, miss=None):
+        """A pipeline's buffers {array id (a direct buffer's own id): [bytes, direct]}, the messages it is reading or
+        writing [index] and the packets' payloads {byte[] id: bytes}: from the pipeline, its handlers (decoders, encoders)
+        and what they read with (ClientMessageReader, PacketIOHelper, the fragments of a message). miss: a set for what
+        is still to read."""
+        hm, lvm = self.hm, self.lvm
+        arr, hs = hm.field(p, "handlers"), None
+        if arr:
+            if arr in hm.obj:
+                hs = hm.elems(arr)
+            elif miss is not None:
+                miss.add(arr)
+        if hs is None:
+            hs = self.hands.get((hm.field(p, "channel") or 0, inbound), ())
+        bufs, msgs, pays = {}, [], {}
+        todo, seen = [p] + [h for h in hs if h], set()
+        while todo and len(seen) < 64:
+            o = todo.pop()
+            if o in seen:
+                continue
+            seen.add(o)
+            reader = hm.cls_of(o) in LV_READERS
+            for nm, v in self.refs(o):
+                k = self.bbi.get(v)
+                if k >= 0:
+                    hb = lvm.bb_hb[k]
+                    key = hb or v
+                    if key not in bufs:
+                        n = self.arr_len(hb) if hb else None
+                        bufs[key] = [n if n is not None else max(0, lvm.bb_cap[k]), lvm.bb_dir[k]]
+                    continue
+                i = self.msgi.get(v)
+                if i >= 0:
+                    msgs.append(i)
+                    continue
+                c = hm.cls_of(v)
+                if c in LV_READERS:
+                    todo.append(v)
+                elif c is not None and c.endswith(".Packet"):
+                    pay = hm.field(v, "payload")
+                    if pay:
+                        pays[pay] = self.arr_len(pay) or 0
+                elif nm == "builderBySessionIdMap" or (c or "").endswith("Long2ObjectHashMap"):   # a message's fragments
+                    if c is None:
+                        if miss is not None:
+                            miss.add(v)
+                    elif hm.field(v, "size"):
+                        vals = hm.field(v, "values")
+                        if vals and vals not in hm.obj:
+                            if miss is not None:
+                                miss.add(vals)
+                        else:
+                            msgs.extend(x for x in (self.msgi.get(e) for e in hm.elems(vals)) if x >= 0)
+                elif reader and nm == "payload" and c is None:          # the bytes of a packet being read or written
+                    pays[v] = self.arr_len(v) or 0
+        return bufs, msgs, pays
+
+    def connections(self, miss=None):
+        """Every connection with a pipeline: {chan, in, out (pipeline ids), q (its outbound queue: index in self.pipes),
+        rb, sb (buffers in and out), rd, wr (messages being read, written), rdp, wrp (packets' payloads)}."""
+        if miss is None and self._conns is not None:
+            return self._conns
+        by = {}
+        for qi, q in enumerate(self.pipes):
+            c = by.setdefault(q["chan"] or ("o", q["id"]), {"chan": q["chan"], "in": 0, "out": 0, "q": -1})
+            c["out"], c["q"] = q["id"], qi
+        for p, ch in self.ipipes:
+            c = by.setdefault(ch or ("i", p), {"chan": ch, "in": 0, "out": 0, "q": -1})
+            c["in"] = p
+        rows = []
+        for c in by.values():
+            c["rb"], c["rd"], c["rdp"] = self.pipe_parts(c["in"], True, miss) if c["in"] else ({}, [], {})
+            c["sb"], c["wr"], c["wrp"] = self.pipe_parts(c["out"], False, miss) if c["out"] else ({}, [], {})
+            q = self.pipes[c["q"]] if c["q"] >= 0 else None
+            heap = sum(lv_arr_size(b[0]) for b in list(c["rb"].values()) + list(c["sb"].values()) if not b[1])
+            c["heap"] = heap + sum(self.m_bytes[i] for i in set(c["rd"]) | set(c["wr"])) + sum(c["rdp"].values()) + \
+                sum(c["wrp"].values()) + (q["bytes"] if q else 0)
+            rows.append(c)
+        rows.sort(key=lambda c: -c["heap"])
+        if miss is None:
+            self._conns = rows
+        return rows
+
+    def counters(self, c, miss=None):
+        """What a connection's pipelines counted since it opened: [bytes read, bytes written, frames read, frames written,
+        last read, last write (ms, the JVM's clock)], None for what is not known (miss: a set for the counters to read)."""
+        hm, out = self.hm, [None] * 6
+        for p, names, at in ((c["in"], ("bytesRead", "normalFramesRead", "lastReadTime"), 0),
+                             (c["out"], ("bytesWritten", "normalFramesWritten", "lastWriteTime"), 1)):
+            o = hm.obj.get(p) if p else None
+            if o is None or o[0] < 0:
+                continue
+            lay = hm.layout(o[0])
+            for j, nm in enumerate(names):
+                x = lay.get(nm)
+                if not x:
+                    continue
+                v = hm.field(p, nm)
+                if x[1] == 2:                   # a counter (SwCounter: its value)
+                    if v and v in hm.obj:
+                        v = hm.field(v, "value")
+                    else:
+                        if v and miss is not None:
+                            miss.add(v)
+                        v = None
+                out[at + 2 * j] = v if isinstance(v, int) else None
+        return out
+
+    def top_sent(self, conns, n=5):
+        """The connections this JVM sent the most bytes to since they opened (index), when their counters are read."""
+        x = [(self.counters(c)[1] or 0, i) for i, c in enumerate(conns)]
+        return [i for b, i in sorted(x, reverse=True)[:n] if b > 0]
+
+    def locate(self, conns):
+        """Where each message is: {index: (kind, connection index)}, kind queued, writing, reading (a connection's), task
+        (a request a member works on), future (a client call's request or response); and {byte[] id: (kind, connection
+        index)} for the buffers (rbuf, sbuf) and the packets' payloads."""
+        mw, aw = {}, {}
+        for ci, c in enumerate(conns):
+            if c["q"] >= 0:
+                for it in self.pipes[c["q"]]["items"]:
+                    i = self.msgi.get(it)
+                    if i >= 0:
+                        mw.setdefault(i, ("queued", ci))
+                    else:
+                        pay = self.hm.field(it, "payload")
+                        if pay:
+                            aw.setdefault(pay, ("queued", ci))
+            for i in c["wr"]:
+                mw.setdefault(i, ("writing", ci))
+            for i in c["rd"]:
+                mw.setdefault(i, ("reading", ci))
+            for b in c["wrp"]:
+                aw.setdefault(b, ("writing", ci))
+            for b in c["rdp"]:
+                aw.setdefault(b, ("reading", ci))
+            for b, x in c["rb"].items():
+                aw.setdefault(b, ("rbuf", ci))
+            for b, x in c["sb"].items():
+                aw.setdefault(b, ("sbuf", ci))
+        for i in self.task_msg:
+            mw.setdefault(i, ("task", -1))
+        for i in self.fut_resp:
+            mw.setdefault(i, ("future", -1))
+        for i in self.fut_req:
+            mw.setdefault(i, ("future", -1))
+        return mw, aw
+
+    def group_msgs(self):
+        """A few messages holding each large group's byte[] (their headers name the message type), and the requests of the
+        client calls whose response holds one (their name frames name the data structure)."""
+        out, seen = [], set()
+        for ln, idx in self.groups()[:LV_GROUPS]:
+            n = 0
+            for k in idx:
+                for i in self.big_msgs.get(self.lvm.b_id[k], ()):
+                    if i not in seen:
+                        seen.add(i)
+                        out.append(i)
+                        n += 1
+                if n >= 50:
+                    break
+        return out
+
+    def listed(self, conns):
+        """The connections the report lists: the most heap first, and those the largest groups' copies are in."""
+        keep = list(range(min(LV_CONNS, len(conns))))
+        got = set(keep)
+        for i in self.top_sent(conns):          # the connections sent the most since they opened
+            if i not in got:
+                got.add(i)
+                keep.append(i)
+        mw, aw = self.locate(conns)
+        for ln, idx in self.groups()[:LV_GROUPS]:
+            per = {}
+            for k in idx:
+                b = self.lvm.b_id[k]
+                for w in [mw.get(i) for i in self.big_msgs.get(b, ())] + [aw.get(b)]:
+                    if w and w[1] >= 0 and w[1] not in got and len(keep) < 2 * LV_CONNS:
+                        n = per.get(w[0], 0)
+                        if n < 3:
+                            per[w[0]] = n + 1
+                            got.add(w[1])
+                            keep.append(w[1])
+        return keep
 
     def need(self):
-        """The objects still to read for the report: names, addresses, headers, keys (empty when all are in)."""
+        """The objects still to read for the report: names, addresses, headers, keys, the pipelines' handlers (empty when
+        all are in)."""
         hm, lvm, miss = self.hm, self.lvm, set()
 
         def obj(oid):
@@ -9172,16 +10097,26 @@ class LvAnalysis(object):
             if j >= 0 and not lvm.fr_type[j]:
                 obj(lvm.fr_content[j])
 
-        for q in self.focus():
-            ch = q["chan"]
+        conns = self.connections(miss)
+        for c in conns:                         # every connection's type (a client's language, a member...), its counters
+            cn = self.conn_of_chan.get(c["chan"])
+            if cn:
+                string(hm.field(cn, "connectionType"))
+            self.counters(c, miss)
+        for ci in self.listed(conns):
+            c = conns[ci]
+            ch = c["chan"]
             if obj(ch):
                 sockaddr(hm.field(ch, "remoteAddress"))
                 sockaddr(hm.field(ch, "localAddress"))
-            c = self.conn_of_chan.get(ch)
-            if c:
-                string(hm.field(c, "connectionType"))
-                sockaddr(hm.field(c, "remoteAddress"))
-                e = self.ep_of_conn.get(c)
+            cn = self.conn_of_chan.get(ch)
+            if cn:
+                string(hm.field(cn, "connectionType"))
+                sockaddr(hm.field(cn, "remoteAddress"))
+                ci = hm.field(cn, "client")             # this JVM is a client: which client instance
+                if ci and obj(ci):
+                    string(hm.field(ci, "instanceName"))
+                e = self.ep_of_conn.get(cn)
                 if e:
                     string(hm.field(e, "clientName"))
                     sockaddr(hm.field(e, "socketAddress"))
@@ -9190,7 +10125,7 @@ class LvAnalysis(object):
                         if lay and lay[1] == 2:
                             string(hm.field(e, f))
                     obj(hm.field(e, "clientUuid"))
-                for t in self.tasks_of_conn.get(c, ())[:LV_TASKS]:
+                for t in self.tasks_of_conn.get(cn, ())[:LV_TASKS]:
                     pr = hm.field(t, "parameters")
                     if obj(pr):
                         string(hm.field(pr, "name"))
@@ -9200,28 +10135,84 @@ class LvAnalysis(object):
                     i = self.msgi.get(hm.field(t, "clientMessage") or 0)
                     if i >= 0:
                         header(i)
-            for i in q["msgs"][:2000]:
+            q = self.pipes[c["q"]] if c["q"] >= 0 else None
+            for i in (q["msgs"][:2000] if q else []) + c["rd"][:200] + c["wr"][:200]:
                 header(i)
+        for _ln, idx in self.groups()[:LV_GROUPS]:              # the responses holding a copy: their headers
+            n = 0
+            for k in idx:
+                for i in self.big_msgs.get(lvm.b_id[k], ()):
+                    if n < LV_ASKED:
+                        header(i)
+                        n += 1
+        def client(u):
+            e = self.ep_by_uuid.get(u)
+            if e:
+                string(hm.field(e, "clientName"))
+                sockaddr(hm.field(e, "socketAddress"))
+                obj(hm.field(e, "clientUuid"))
+            elif u:
+                obj(u)
+
+        def op_read(op):
+            if obj(op):
+                string(hm.field(op, "name"))
+                key = hm.field(op, "dataKey")
+                if obj(key):
+                    obj(hm.field(key, "payload"))
+                return True
+            return False
+
+        for tk in lvm.kept.get("lv_task", ()):                  # the requests of the message tasks: their correlation id
+            i = self.msgi.get(hm.field(tk, "clientMessage") or 0)
+            if i >= 0:
+                header(i)
+        per, cand = self.asked_prep()                           # the client requests that may have asked for them
+        ks = set(k for x in cand.values() for k in x) | set(k for x in self.op_by_res().values() for k in x)
+        for k in ks:
+            op_read(lvm.op_id[k])
+            client(lvm.op_uuid[k])
+        tcorr = self.task_corr()
+        for rs in per.values():
+            for _i, c, _t in rs:
+                for tk in tcorr.get(c, ()):
+                    pr = hm.field(tk, "parameters")
+                    if obj(pr):
+                        string(hm.field(pr, "name"))
+                        k = hm.field(pr, "key")
+                        if obj(k):
+                            obj(hm.field(k, "payload"))
+                    e = hm.field(tk, "endpoint")
+                    if e and e in hm.obj:
+                        client(hm.field(e, "clientUuid") or 0)
+                        if not self.ep_by_uuid.get(hm.field(e, "clientUuid") or 0):
+                            string(hm.field(e, "clientName"))
+                            sockaddr(hm.field(e, "socketAddress"))
+        for ln, idx in self.groups()[:LV_GROUPS]:               # the calls a value came back to (forwarded requests)
+            fps = {}
+            for k in idx:
+                fps[lvm.b_fp[k]] = fps.get(lvm.b_fp[k], 0) + 1
+            fp = max(fps.items(), key=lambda x: x[1])[0]
+            for op, _w, pk in self.fwd_ops(ln, fp):
+                if op and op_read(op):
+                    client(hm.field(op, "callerUuid") or 0)
+                cn = hm.field(pk, "conn")              # the member it came from
+                if obj(cn):
+                    sockaddr(hm.field(cn, "remoteAddress"))
+        for e in lvm.kept.get("lv_ep", ()):                     # how each client routes its requests (5.5 and later)
+            rm = hm.field(e, "routingMode")
+            if rm and obj(rm):
+                string(hm.field(rm, "name"))
+        mw = self.locate(conns)[0]
         for i in self.group_msgs():
             header(i)
+            r = self.request_of(i, mw.get(i), conns)
+            if r >= 0:                                              # the request it answers: its data structure
+                header(r)
+                obj(self.name_frame(r))
         for s in lvm.kept.get("lv_schema", ()):
             string(hm.field(s, "typeName"))
         return miss
-
-    def group_msgs(self):
-        """A few messages holding each large group's byte[] (their headers name the message type)."""
-        out, seen = [], set()
-        for ln, idx in self.groups()[:LV_GROUPS]:
-            n = 0
-            for k in idx:
-                i = self.big_msg.get(self.lvm.b_id[k])
-                if i is not None and i not in seen:
-                    seen.add(i)
-                    out.append(i)
-                    n += 1
-                    if n >= 50:
-                        break
-        return out
 
     def groups(self):
         """The large byte[] by length, the ones worth listing (repeated, or of LV_SINGLE and more) first: by the bytes of
@@ -9242,25 +10233,27 @@ class LvAnalysis(object):
             g = self._groups = sorted(by.items(), key=rank)
         return g
 
-    def conn_text(self, q):
-        """(remote address, local address, type, the client: name, version, uuid) of a queue's connection."""
+    def conn_text(self, c):
+        """(remote address, local address, type, the client: name, version, uuid, connection) of a connection."""
         hm = self.hm
-        ch = q["chan"]
+        ch = c["chan"]
         remote = lv_sockaddr(hm, hm.field(ch, "remoteAddress")) if ch else None
         local = lv_sockaddr(hm, hm.field(ch, "localAddress")) if ch else None
-        c = self.conn_of_chan.get(ch)
-        ctype = ccls = None
-        client = None
-        if c:
-            ccls = hm.cls_of(c)
-            raw = hm.string(hm.field(c, "connectionType"))
+        cn = self.conn_of_chan.get(ch)
+        ctype = client = None
+        if cn:
+            ccls = hm.cls_of(cn)
+            raw = hm.string(hm.field(cn, "connectionType"))
             if raw:
                 ctype = [LV_CONN_TYPES.get(raw, raw), raw]
             elif ccls and ccls.endswith("TcpClientConnection"):
-                ctype = ["member", "this JVM is a client"]
+                ctype = ["to a member", "this JVM is a client"]
+                nm = hm.string(hm.field(hm.field(cn, "client"), "instanceName"))
+                if nm:
+                    client = {"name": nm, "ver": None, "uuid": None, "ep": None, "self": True}
             if not remote:
-                remote = lv_sockaddr(hm, hm.field(c, "remoteAddress"))
-            e = self.ep_of_conn.get(c)
+                remote = lv_sockaddr(hm, hm.field(cn, "remoteAddress"))
+            e = self.ep_of_conn.get(cn)
             if e and not remote:
                 remote = lv_sockaddr(hm, hm.field(e, "socketAddress"))
             if e:
@@ -9273,11 +10266,14 @@ class LvAnalysis(object):
                             break
                 client = {"name": hm.string(hm.field(e, "clientName")), "ver": ver, "uuid": lv_uuid(hm, hm.field(e, "clientUuid")),
                           "ep": "0x%x" % e}
-        return remote, local, ctype, client, c
+                mode = self.ep_mode(e)
+                if mode:
+                    client["mode"] = mode
+        return remote, local, ctype, client, cn
 
-    def task_rows(self, c, queued_corr):
+    def task_rows(self, cn, queued_corr, written_corr):
         hm, rows = self.hm, []
-        for t in self.tasks_of_conn.get(c, ())[:LV_TASKS]:
+        for t in self.tasks_of_conn.get(cn, ())[:LV_TASKS]:
             r = {"cls": hm.cls_of(t).rsplit(".", 1)[-1], "id": "0x%x" % t}
             pr = hm.field(t, "parameters")
             if pr:
@@ -9295,47 +10291,157 @@ class LvAnalysis(object):
                 r["corr"] = h[1]
                 if h[2] is not None:
                     r["pt"] = h[2]
-                r["queued"] = (h[1] in queued_corr)
+                r["queued"] = "writing" if h[1] in written_corr else (h[1] in queued_corr)
             rows.append(r)
         rows.sort(key=lambda r: (r.get("corr") is None, r.get("corr") or 0))
         return rows
 
+    def types_of(self, msgs):
+        """[[message type, messages, bytes]] of some messages, the most bytes first."""
+        types = {}
+        for i in msgs:
+            h = self.header(i)
+            nm = hz_msg_name(h[0]) if h else "message type not read"
+            x = types.setdefault(nm, [0, 0])
+            x[0] += 1
+            x[1] += self.m_bytes[i]
+        return sorted(([nm, v[0], v[1]] for nm, v in types.items()), key=lambda x: (-x[2], -x[1]))[:8]
+
     def finish(self, heap_bytes, complete):
-        hm, lvm = self.hm, self.lvm
+        hm, lvm, lvx = self.hm, self.lvm, self.lvx
         schemas = {}
         for s in lvm.kept.get("lv_schema", ()):
             sid, nm = hm.field(s, "schemaId"), hm.string(hm.field(s, "typeName"))
             if sid is not None and nm:
                 schemas[sid] = nm
-        # the queues
-        queues, qrow = [], {}
-        for k in self.pipes_order[:LV_QUEUES]:
-            q = self.pipes[k]
-            if not q["items"]:
-                continue
-            types, corr = {}, []
-            for i in q["msgs"]:
+        conns = self.connections()
+        mw, aw = self.locate(conns)
+        own = lvx.get("pipes")                  # pipeline id -> [objects, bytes it keeps alive on its own, live] (exact)
+        big_lab = lvx.get("big")                # large byte[] id -> its owner label, -1 when garbage (exact pass)
+        ds = lvx.get("ds") or {}                # label -> [kind, name] of a data structure
+        deadm = lvx.get("deadm") or ()          # the client messages that are garbage
+        content_ds = {}                         # (length, checksum) -> the label of a data structure that holds that content
+        if big_lab:
+            for k in range(len(lvm.b_id)):
+                lab = big_lab.get(lvm.b_id[k])
+                if lab is not None and (lab in ds or lab == HX_MULTI):
+                    content_ds.setdefault((lvm.b_len[k], lvm.b_fp[k]), lab)
+        # the connections: all of them in the totals, the ones listed in rows
+        cx = {"n": len(conns), "in": [0, 0, 0], "out": [0, 0, 0], "direct": [0, 0], "rd": [0, 0], "wr": [0, 0], "q": [0, 0],
+              "own": [0, 0] if own is not None else None, "dead": 0}
+        sizes = {}
+        for c in conns:
+            for d, key in ((0, "rb"), (1, "sb")):
+                x = cx["in" if d == 0 else "out"]
+                x[0] += 1 if c["in" if d == 0 else "out"] else 0
+                for n, direct in c[key].values():
+                    if direct:
+                        cx["direct"][0] += 1
+                        cx["direct"][1] += n
+                        continue
+                    x[1] += 1
+                    x[2] += lv_arr_size(n)
+                    s = sizes.setdefault(n, [0, 0])
+                    s[d] += 1
+            cx["rd"][0] += len(set(c["rd"])) + len(c["rdp"])
+            cx["rd"][1] += sum(self.m_bytes[i] for i in set(c["rd"])) + sum(c["rdp"].values())
+            cx["wr"][0] += len(set(c["wr"])) + len(c["wrp"])
+            cx["wr"][1] += sum(self.m_bytes[i] for i in set(c["wr"])) + sum(c["wrp"].values())
+            if c["q"] >= 0:
+                q = self.pipes[c["q"]]
+                cx["q"][0] += len(q["items"])
+                cx["q"][1] += q["bytes"]
+            if own is not None:
+                a, b = own.get(c["in"]), own.get(c["out"])
+                cx["own"][0] += a[1] if a else 0
+                cx["own"][1] += b[1] if b else 0
+                if (a or b) and not (a and a[2]) and not (b and b[2]):
+                    cx["dead"] += 1
+        cx["sizes"] = sorted(([n, v[0], v[1]] for n, v in sizes.items()), key=lambda x: -(x[1] + x[2]) * lv_arr_size(x[0]))[:6]
+        # the connections listed
+        rows, rowof = [], {}
+        listed = self.listed(conns)
+        types_n = {}
+        for ci in listed:
+            c = conns[ci]
+            remote, local, ctype, client, cn = self.conn_text(c)
+            q = self.pipes[c["q"]] if c["q"] >= 0 else None
+            corr, wcorr = [], set()
+            for i in (q["msgs"] if q else ()):
                 h = self.header(i)
-                nm = hz_msg_name(h[0]) if h else "message type not read"
-                x = types.setdefault(nm, [0, 0])
-                x[0] += 1
-                x[1] += self.m_bytes[i]
                 if h:
                     corr.append(h[1])
-            if q["packets"]:
-                types["member Packet"] = [q["packets"], q["pbytes"]]
-            for c, n in q["other"].items():
-                types[c.rsplit(".", 1)[-1]] = [n, 0]
-            remote, local, ctype, client, c = self.conn_text(q)
-            row = {"remote": remote, "local": local, "type": ctype, "client": client, "n": len(q["items"]), "pri": q["pri"],
-                   "bytes": q["bytes"], "unknown": q["unknown"], "walked": q["walked"],
-                   "types": sorted(([nm, v[0], v[1]] for nm, v in types.items()), key=lambda x: (-x[2], -x[1]))[:8],
-                   "corr": [min(corr), max(corr)] if corr else None, "pipe": "0x%x" % q["id"], "conn": "0x%x" % c if c else None,
-                   "tasks": self.task_rows(c, set(corr)) if c else []}
-            if c and len(self.tasks_of_conn.get(c, ())) > LV_TASKS:
-                row["ntasks"] = len(self.tasks_of_conn[c])
-            qrow[k] = len(queues)
-            queues.append(row)
+            for i in c["wr"]:
+                h = self.header(i)
+                if h:
+                    wcorr.add(h[1])
+            rb = [v for v in c["rb"].values() if not v[1]]
+            sb = [v for v in c["sb"].values() if not v[1]]
+            db = [v for v in list(c["rb"].values()) + list(c["sb"].values()) if v[1]]
+            row = {"remote": remote, "local": local, "type": ctype, "client": client, "heap": c["heap"],
+                   "rb": [len(rb), sum(lv_arr_size(v[0]) for v in rb)], "sb": [len(sb), sum(lv_arr_size(v[0]) for v in sb)],
+                   "db": [len(db), sum(v[0] for v in db)],
+                   "rd": [len(set(c["rd"])) + len(c["rdp"]), sum(self.m_bytes[i] for i in set(c["rd"])) + sum(c["rdp"].values())],
+                   "wr": [len(set(c["wr"])) + len(c["wrp"]), sum(self.m_bytes[i] for i in set(c["wr"])) + sum(c["wrp"].values())],
+                   "rdt": self.types_of(set(c["rd"])), "wrt": self.types_of(set(c["wr"])),
+                   "n": len(q["items"]) if q else 0, "pri": q["pri"] if q else 0, "bytes": q["bytes"] if q else 0,
+                   "unknown": q["unknown"] if q else 0, "walked": q["walked"] if q else True,
+                   "pipe": "0x%x" % c["out"] if c["out"] else None, "ipipe": "0x%x" % c["in"] if c["in"] else None,
+                   "conn": "0x%x" % cn if cn else None, "tasks": self.task_rows(cn, set(corr), wcorr) if cn else []}
+            if q:
+                types = dict((t[0], [t[1], t[2]]) for t in self.types_of(q["msgs"]))
+                if q["packets"]:
+                    types["member Packet"] = [q["packets"], q["pbytes"]]
+                for cc, n in q["other"].items():
+                    types[cc.rsplit(".", 1)[-1]] = [n, 0]
+                row["types"] = sorted(([nm, v[0], v[1]] for nm, v in types.items()), key=lambda x: (-x[2], -x[1]))[:8]
+                row["corr"] = [min(corr), max(corr)] if corr else None
+            else:
+                row["types"], row["corr"] = [], None
+            if own is not None:
+                a, b = own.get(c["in"]), own.get(c["out"])
+                if a or b:
+                    row["own"] = [a[1] if a else None, b[1] if b else None]
+                    row["dead"] = not (a and a[2]) and not (b and b[2])
+            if big_lab:                         # what it sends that a data structure stores (the same bytes, or a copy)
+                sx = {}
+                for i in set(q["msgs"] if q else ()) | set(c["wr"]):
+                    for b in self.msg_big.get(i, ()):
+                        lab = big_lab.get(b)
+                        k = lvm.big.get(b)
+                        if lab is not None and (lab in ds or lab == HX_MULTI):
+                            x = sx.setdefault((lab, 1), [0, 0])
+                        elif k is not None and (lvm.b_len[k], lvm.b_fp[k]) in content_ds:
+                            x = sx.setdefault((content_ds[(lvm.b_len[k], lvm.b_fp[k])], 0), [0, 0])
+                        else:
+                            continue
+                        x[0] += 1
+                        x[1] += lvm.b_len[k] if k is not None else 0
+                if sx:                          # [kind, name, the same bytes (1) or a copy (0), messages, bytes]
+                    row["ds"] = sorted((ds.get(lab, ["", ""]) + [same] + v for (lab, same), v in sx.items()), key=lambda x: -x[4])[:4]
+            if cn and len(self.tasks_of_conn.get(cn, ())) > LV_TASKS:
+                row["ntasks"] = len(self.tasks_of_conn[cn])
+            ct = self.counters(c)               # since it opened: bytes and frames read and written, the last read and write
+            if any(v is not None for v in ct):
+                ep = getattr(self, "epoch", None)
+                row["ctr"] = ct[:4] + [ep - ct[4] if ep and ct[4] and ct[4] > 0 else None, ep - ct[5] if ep and ct[5] and ct[5] > 0 else None]
+                e = self.ep_of_conn.get(cn) if cn else None
+                born = hm.field(e, "creationTime") if e else None
+                if ep and isinstance(born, int) and 0 < born <= ep:
+                    row["age"] = ep - born
+            rowof[ci] = len(rows)
+            rows.append(row)
+        for c in conns:                         # the connections by type (a client's language, member...)
+            ctype = self.conn_text(c)[2] if self.conn_of_chan.get(c["chan"]) else None
+            t = ctype[0] if ctype else "not known"
+            x = types_n.setdefault(t, [0, 0])
+            x[0] += 1
+            x[1] += sum(lv_arr_size(v[0]) for v in list(c["rb"].values()) + list(c["sb"].values()) if not v[1])
+        cx["types"] = sorted(([t, v[0], v[1]] for t, v in types_n.items()), key=lambda x: -x[2])[:8]
+        cts = [self.counters(c) for c in conns]
+        if any(ct[1] is not None for ct in cts):     # bytes written and read over all the connections since they opened
+            cx["sent"] = [sum(ct[1] or 0 for ct in cts), sum(ct[0] or 0 for ct in cts)]
+            cx["top"] = [rowof[i] for i in self.top_sent(conns) if i in rowof]
         # the groups of large byte[]: same length; same content within (the checksum)
         groups = []
         for ln, idx in [x for x in self.groups() if len(x[1]) > 1 or x[0] >= LV_SINGLE][:LV_GROUPS]:
@@ -9344,42 +10450,114 @@ class LvAnalysis(object):
                 fps[lvm.b_fp[k]] = fps.get(lvm.b_fp[k], 0) + 1
             fp, same = max(fps.items(), key=lambda x: x[1])
             head = lvm.heads.get((ln, fp), b"")
-            held = {"frame": 0, "packet": 0, "hdata": 0, "other": 0}
-            mtypes, qs = {}, {}
+            held = {"frame": 0, "packet": 0, "hdata": 0, "buffer": 0, "other": 0}
+            mtypes, where, maps = {}, {}, {}
+            dead = dsame = 0
+            pick = None
             for k in idx:
                 b = lvm.b_id[k]
-                if b in self.in_frame:
+                lab = big_lab.get(b) if big_lab else None
+                if lab == -1:
+                    dead += 1
+                    if lvm.b_fp[k] == fp:
+                        dsame += 1
+                if lab is not None and (lab in ds or lab == HX_MULTI):     # a data structure holds it...
+                    maps.setdefault(lab, [0, 0])[0] += 1
+                elif (ln, lvm.b_fp[k]) in content_ds:                       # ... or a copy of what one holds
+                    maps.setdefault(content_ds[(ln, lvm.b_fp[k])], [0, 0])[1] += 1
+                if lvm.b_fp[k] == fp:           # the copy to read the value from: a live one, one a data structure holds
+                    score = (lab != -1, lab in ds or lab == HX_MULTI)
+                    if pick is None or score > pick[0]:
+                        pick = (score, k)
+                ms = self.big_msgs.get(b)
+                hits = []
+                if ms:
                     held["frame"] += 1
-                    i = self.big_msg.get(b)
-                    if i is not None:
+                    for i in ms:
                         h = self.header(i)
                         nm = hz_msg_name(h[0]) if h else "message type not read"
                         mtypes[nm] = mtypes.get(nm, 0) + 1
-                        qi = self.item_q.get(lvm.msg_id[i])
-                        key = qrow.get(qi, -1) if qi is not None else -2
-                        qs[key] = qs.get(key, 0) + 1
-                    continue
-                pk = self.packet_of.get(b)
-                if pk is not None:
+                        hits.append(mw.get(i) or (("garbage", -2) if lvm.msg_id[i] in deadm else ("none", -2)))
+                elif b in self.packet_of:
                     held["packet"] += 1
+                    pk = self.packet_of[b]
                     qi = self.item_q.get(pk)
-                    key = qrow.get(qi, -1) if qi is not None else -2
-                    qs[key] = qs.get(key, 0) + 1
-                    continue
-                if b in lvm.hdata:
+                    hits.append(aw.get(b) or (("queued", -1) if qi is not None else ("garbage", -2) if lab == -1 else ("none", -2)))
+                elif b in aw and aw[b][0] in ("rbuf", "sbuf", "reading", "writing"):
+                    held["buffer" if aw[b][0] in ("rbuf", "sbuf") else "packet"] += 1
+                    hits.append(aw[b])
+                elif b in lvm.hdata:
                     held["hdata"] += 1
                 else:
                     held["other"] += 1
-            sz = (16 + ln + 7) & ~7
+                if lab is not None and (lab in ds or lab == HX_MULTI):
+                    hits.append(("stored", -2))
+                for kind, ci in hits:
+                    x = where.setdefault(kind, [0, set(), []])
+                    x[0] += 1
+                    if ci >= 0:
+                        x[1].add(ci)
+                        r = rowof.get(ci)
+                        if r is not None and r not in x[2] and len(x[2]) < 3:
+                            x[2].append(r)
+            sz = lv_arr_size(ln)
             # serialized Data (partition hash, serializer type id, payload): held by a frame, a HeapData or a Packet, or
             # its format confirms it (a class name, a text)
-            d = lv_data(head, schemas)
+            d = lv_data(head, schemas, 1000)
             if d and not (held["frame"] or held["hdata"] or held["packet"]) and not (d.get("cls") or d.get("text")):
                 d = None
             g = {"len": ln, "n": len(idx), "same": same, "bytes": sz * len(idx), "held": held,
                  "msgs": sorted(([nm, n] for nm, n in mtypes.items()), key=lambda x: -x[1])[:4],
-                 "queues": sorted(([k, n] for k, n in qs.items()), key=lambda x: -x[1])[:6],
-                 "ids": ["0x%x" % lvm.b_id[k] for k in idx[:3]], "cmp": "checksum" if lvm.b_off[idx[0]] < 0 else "sampled"}
+                 "where": sorted(([kind, v[0], len(v[1]), v[2]] for kind, v in where.items()), key=lambda x: -x[1]),
+                 "ids": ["0x%x" % lvm.b_id[k] for k in idx[:3]], "cmp": "checksum" if lvm.gz else "sampled"}
+            if pick is not None and lvm.b_off[pick[1]] >= 0:
+                k = pick[1]
+                g["get"] = {"id": "0x%x" % lvm.b_id[k], "at": lvm.b_off[k], "ids": hm.ids}
+            cr = [(self.carry[lvm.b_id[k]], self.pk_from(self.packet_of.get(lvm.b_id[k]))) for k in idx if lvm.b_id[k] in self.carry]
+            if cr:                              # answers from the member that owns a value (of that length): forwarded requests
+                lens, srcs = [x[0] for x in cr], {}
+                for _l, a in cr:
+                    srcs[a] = srcs.get(a, 0) + 1
+                g["carries"] = [max(set(lens), key=lens.count), len(cr), sorted(([a, n] for a, n in srcs.items()), key=lambda x: -x[1])[:4]]
+            if big_lab is not None:
+                g["dead"], g["dsame"] = dead, dsame
+            if maps:                            # [kind, name, copies it holds, copies elsewhere of what it holds]
+                g["maps"] = sorted((ds.get(lab, ["", ""]) + v for lab, v in maps.items()), key=lambda x: -(x[2] + x[3]))[:4]
+            # the requests the responses answer (a client call's, a member's message task): the data structure they name
+            reqs = {}
+            for k in idx:
+                for i in self.big_msgs.get(lvm.b_id[k], ()):
+                    r = self.request_of(i, mw.get(i), conns)
+                    h = self.header(r) if r >= 0 else None
+                    if h:
+                        key = (hz_msg_name(h[0]), self.req_name(r) or "")
+                        reqs[key] = reqs.get(key, 0) + 1
+            if reqs:
+                g["reqs"] = sorted(([a, b, n] for (a, b), n in reqs.items()), key=lambda x: -x[2])[:4]
+            tl, ops = self.group_times(idx, mw, conns, fp)
+            ak, atl = self.asked(ln, idx, fp, mw, conns)
+            if ak:
+                g["asked"] = ak
+            if len(atl) > len(tl):              # the requests matched: when they were made
+                tl = [int(x) for x in atl]
+            if tl:                              # when they were asked for: first and last (ms before the dump), most in 1 s
+                ep = getattr(self, "epoch", None)
+                most, j = 0, 0
+                for i, x in enumerate(tl):
+                    while x - tl[j] >= 1000:
+                        j += 1
+                    most = max(most, i - j + 1)
+                g["times"] = {"n": len(tl), "span": tl[-1] - tl[0], "peak": most,
+                              "first": ep - tl[0] if ep else None, "last": ep - tl[-1] if ep else None}
+            od = {}
+            for op in ([] if ak and ak.get("n") else ops):    # the requests' operations: map, key
+                nm = hm.string(hm.field(op, "name"))
+                ko = hm.obj.get(hm.field(hm.field(op, "dataKey"), "payload") or 0)
+                d_ = lv_data(ko[1]) if ko is not None and ko[0] == -8 else None
+                key = (hm.cls_of(op) or "?").rsplit(".", 1)[-1], nm or "", (d_.get("text") or d_["type"]) if d_ else ""
+                od[key] = od.get(key, 0) + 1
+            if od:
+                g["ops"] = [list(k) + [n] for k, n in od.items()]
             if d:
                 g["data"] = d
             names = lv_classes(head)
@@ -9391,49 +10569,177 @@ class LvAnalysis(object):
                     g["text"] = t
             groups.append(g)
         nq = [q for q in self.pipes if q["items"]]
-        out = {"min": LV_MIN, "thr": [LV_COPIES_ALERT, LV_COPIES_BYTES, LV_QUEUE_ALERT],
-               "arrays": len(lvm.b_id), "abytes": sum(((16 + x + 7) & ~7) for x in lvm.b_len), "groups": groups,
-               "queues": queues, "nqueues": len(nq), "queued": [sum(len(q["items"]) for q in nq), sum(q["bytes"] for q in nq)],
+        out = {"min": LV_MIN, "thr": [LV_COPIES_ALERT, LV_COPIES_BYTES, LV_QUEUE_ALERT, LV_BUF_ALERT, LV_BUF_BYTES],
+               "arrays": len(lvm.b_id), "abytes": sum(lv_arr_size(x) for x in lvm.b_len), "groups": groups,
+               "conns": rows, "cx": cx, "nqueues": len(nq), "queued": [sum(len(q["items"]) for q in nq), sum(q["bytes"] for q in nq)],
                "messages": len(lvm.msg_id), "complete": complete and not self.partial and not lvm.capped,
-               "partial": self.partial, "capped": lvm.capped}
-        loose = [i for i in range(len(lvm.msg_id)) if lvm.msg_id[i] not in self.item_q and self.m_bytes[i] >= LV_MIN]
+               "partial": self.partial, "capped": lvm.capped, "exact": big_lab is not None,
+               "futs": [len(self.fut_resp), sum(self.m_bytes[i] for i in self.fut_resp)], "live": lvx.get("live")}
+        if big_lab is not None:
+            out["adead"] = sum(1 for b in lvm.b_id if big_lab.get(b) == -1)
+        loose = [i for i in range(len(lvm.msg_id)) if i not in mw and self.m_bytes[i] >= LV_MIN]
         if loose:
-            out["loose"] = [len(loose), sum(self.m_bytes[i] for i in loose)]
+            out["loose"] = [len(loose), sum(self.m_bytes[i] for i in loose), sum(1 for i in loose if lvm.msg_id[i] in deadm)]
         out["alert"] = lv_alert(out, heap_bytes)
         return out
 
 
+def lv_arr_size(n):
+    """A byte[]'s size in the heap: 16-byte header, aligned on 8."""
+    return (16 + n + 7) & ~7
+
+
 def lv_alert(lv, heap_bytes):
-    """The finding, when there is one: a connection with LV_QUEUE_ALERT bytes or more queued, or LV_COPIES_ALERT copies or
-    more of one large value adding up to LV_COPIES_BYTES or more."""
+    """The finding, when there is one: LV_COPIES_ALERT live copies or more of one large value adding up to LV_COPIES_BYTES
+    or more; a connection with LV_QUEUE_ALERT bytes or more to send (queued and being written); the connections' buffers
+    taking LV_BUF_ALERT of the heap and LV_BUF_BYTES or more. With the exact pass, shares are of the live heap (what the GC
+    roots reach: garbage left out, as Eclipse MAT does by default)."""
     parts = []
-    pct = lambda b: " (%.0f%% of the heap)" % (100.0 * b / heap_bytes) if heap_bytes else ""
+    if lv.get("live"):
+        heap_bytes = lv["live"]
+    pct = lambda b: " (%.0f%% of the %sheap)" % (100.0 * b / heap_bytes, "live " if lv.get("live") else "") if heap_bytes else ""
     g = lv["groups"][0] if lv["groups"] else None
     if g and g["same"] >= LV_COPIES_ALERT and g["same"] * g["len"] >= LV_COPIES_BYTES:
         what = ""
         d = g.get("data")
         if d:
             what = " (" + d["type"] + (": " + d["cls"] if d.get("cls") else "") + ")"
-        parts.append("%s copies of one %s value%s: %s%s" % (format(g["same"], ","), human_size(g["len"]), what,
-                                                          human_size(g["same"] * g["len"]), pct(g["same"] * g["len"])))
-    q = lv["queues"][0] if lv["queues"] else None
-    if q and q["bytes"] >= LV_QUEUE_ALERT:
+        dead, n = g.get("dsame", 0), g["same"]
+        if dead and dead >= n:                  # made and dropped already: the rate of such requests is the problem
+            state = ": %s, all of them garbage now (the next collection frees them)" % human_size(n * g["len"])
+        else:
+            state = ": %s%s" % (human_size((n - dead) * g["len"]), pct((n - dead) * g["len"])) + \
+                (" (and %s more that are garbage)" % format(dead, ",") if dead else "")
+        parts.append("%s copies of one %s value%s%s" % (format(n, ","), human_size(g["len"]), what, state))
+        w = lv_where_text(g, lv["conns"], 1)
+        if w:
+            parts[-1] += ", " + w
+        ak = g.get("asked") or {}
+        if ak.get("n") and ak.get("call"):      # the client requests they answer (their operations)
+            parts[-1] += ": the responses to %s%s%s" % (ak["call"], " on " + ak["map"] if ak.get("map") else "", ", key " + ak["key"] if ak.get("key") else "")
+            if ak.get("fwd"):
+                parts[-1] += ", " + lv_fwd_text(ak["fwd"])
+        elif g.get("reqs"):                     # the requests they answer: what was asked for
+            parts[-1] += ": the responses to %s" % ", ".join("%s %s%s" % (format(n_, ","), op.replace(" request", ""), " on " + nm if nm else "")
+                                                             for op, nm, n_ in g["reqs"][:2])
+        elif g.get("ops"):
+            parts[-1] += ": %s" % ", ".join("%s on %s%s" % (op, nm or "?", ", key " + key if key else "") for op, nm, key, _n in g["ops"][:2])
+        if ak.get("fwd") and not (ak.get("n") and ak.get("call")):
+            parts[-1] += "; " + lv_fwd_text(ak["fwd"])
+        t = lv_times_text(g.get("times"))
+        if t:
+            parts[-1] += "; " + t
+        c = lv_clients_text(ak)
+        if c:
+            parts[-1] += (" " if t else "; asked for ") + c
+        elif ak.get("gone"):
+            parts[-1] += "; who asked for them%s is no longer in the dump (their requests were collected before these copies)" % ("" if t else " and when")
+        elif ak.get("of") and not ak.get("n"):
+            parts[-1] += "; who asked for them: not known for sure%s" % (
+                " (%s of the responses match requests of several clients: each client numbers its own)" % format(ak["amb"], ",") if ak.get("amb") else "")
+    cx = lv.get("cx") or {}
+    bufs = cx.get("in", [0, 0, 0])[2] + cx.get("out", [0, 0, 0])[2]
+    if heap_bytes and bufs >= LV_BUF_BYTES and bufs >= LV_BUF_ALERT * heap_bytes:
+        kinds = ", ".join("%s %s%s" % (format(n, ","), t, "" if n == 1 or re.search(r"^to | to | is |known$", t) else "s")
+                          for t, n, _b in cx.get("types", ())[:3])
+        sz = cx.get("sizes") or []
+        each = " of %s" % human_size(sz[0][0]) if len(sz) == 1 else ", mostly %s" % human_size(sz[0][0]) if sz else ""
+        parts.append("%s connections%s keep %s%s in their buffers: %s receive buffers (%s) and %s send buffers (%s)%s" % (
+            format(cx["n"], ","), " (%s)" % kinds if kinds else "", human_size(bufs), pct(bufs), format(cx["in"][1], ","),
+            human_size(cx["in"][2]), format(cx["out"][1], ","), human_size(cx["out"][2]), each))
+    q = max(lv["conns"], key=lambda r: r["bytes"] + r["wr"][1]) if lv["conns"] else None
+    if q and q["bytes"] + q["wr"][1] >= LV_QUEUE_ALERT:
         who = q["remote"] or "a connection"
         if q.get("type"):
             who += ", " + q["type"][0] + (" " + q["client"]["name"] if q.get("client") and q["client"].get("name") else "")
-        t = q["types"][0] if q["types"] else None
-        if t and t[1] >= 0.9 * q["n"]:
+        t = (q["types"] or q["wrt"] or [None])[0]
+        n = q["n"] + q["wr"][0]
+        if t and t[1] >= 0.9 * n:
             what = "%s %s" % (format(t[1], ","), t[0] + ("s" if t[1] != 1 else "") if re.search(r"(response|request|event|Packet)$", t[0])
                               else ("message" if t[1] == 1 else "messages") + " (" + t[0] + ")")
         else:
-            what = "%s messages" % format(q["n"], ",")
-        parts.append("%s%s (%s) queued to %s" % ("" if q["walked"] else "at least ", what, human_size(q["bytes"]), who))
+            what = "%s messages" % format(n, ",")
+        parts.append("%s%s (%s) to send to %s" % ("" if q["walked"] else "at least ", what, human_size(q["bytes"] + q["wr"][1]), who))
+        same = [x for x in q.get("ds") or () if x[2]]
+        if same:                                # the bytes of a stored value: no heap of their own
+            parts[-1] += ", holding the bytes of what %s stores" % " and ".join("%s %s" % (x[0], x[1]) if x[1] else "several data structures"
+                                                                              for x in same[:2])
+        o = q.get("own")
+        if o:
+            parts[-1] += " (its pipelines keep %s alive on their own)" % human_size((o[0] or 0) + (o[1] or 0))
         tk = [r for r in q["tasks"] if r.get("name")]
         if tk:
             r = tk[0]
             parts.append("its requests still in the heap: %s on %s%s" % (r.get("op", r["cls"]).replace(" request", ""), r["name"],
                                                                          ", key " + r["key"] if r.get("key") else ""))
     return "; ".join(parts) if parts else None
+
+
+LV_WHERE_TEXT = {"queued": ("queued to", "queued to %s connections"), "writing": ("being written to", "being written to %s connections"),
+                 "reading": ("being read from", "being read from %s connections"), "rbuf": ("receive buffers of", "receive buffers of %s connections"),
+                 "sbuf": ("send buffers of", "send buffers of %s connections"), "task": ("in requests being processed", None),
+                 "future": ("kept by client calls (their futures)", None), "stored": ("stored in a data structure", None),
+                 "garbage": ("in messages that are garbage", None), "none": ("in messages no queue, connection or call holds", None)}
+
+
+def lv_secs(ms):
+    return "%.1f s" % (ms / 1000.0) if abs(ms) < 10000 else human_dur(ms / 1000.0)
+
+
+def lv_times_text(t):
+    """When the requests behind a large value were made: 'asked for 180 times within 2.5 s (41 s to 38 s before the dump),
+    up to 120 in one second'."""
+    if not t or not t["n"]:
+        return ""
+    when = " (%s to %s before the dump)" % (lv_secs(t["first"]), lv_secs(t["last"])) if t.get("first") is not None and t["n"] > 1 else \
+        " (%s before the dump)" % lv_secs(t["first"]) if t.get("first") is not None else ""
+    return "asked for %s time%s%s%s%s" % (format(t["n"], ","), "" if t["n"] == 1 else "s", " within %s" % lv_secs(t["span"]) if t["n"] > 1 else "",
+                                          when, ", up to %s in one second" % format(t["peak"], ",") if t["n"] > 2 and t["peak"] > 1 else "")
+
+
+def lv_clients_text(ak, most=3):
+    """Which clients asked for a large value: 'by 3 clients: app-1 (120), app-2 (60, unisocket), app-3 (35)'."""
+    if not ak or not ak.get("clients"):
+        return ""
+    cs = ak["clients"]
+    names = [c[0] for c in cs]
+    same = names[0] if len(cs) > 1 and names[0] and all(x == names[0] for x in names) else None
+    dup = set(x for x in names if x and names.count(x) > 1)
+    label = lambda c: (c[1] or c[0] or "?") if same else (c[0] + " " + c[1] if c[0] in dup and c[1] else c[0] or c[1] or ("uuid " + c[3][:8] if c[3] else "?"))
+    mode = lambda c: c[4] if len(c) > 4 and c[4] in ("unisocket", "multi-member") else None
+    n = ak["nclients"]
+    if n == 1:
+        c = cs[0]
+        x = [y for y in (c[1] if c[0] else None, mode(c) and "a %s client" % mode(c)) if y]
+        return "by 1 client: %s%s" % (label(c), " (%s)" % ", ".join(x) if x else "")
+    out = "by %s clients%s: %s" % (format(n, ","), ", all named %s" % same if same and len(cs) == n else "",
+                                   ", ".join("%s (%s%s)" % (label(c), format(c[2], ","), ", " + mode(c) if mode(c) else "") for c in cs[:most]))
+    return out + (" and %s more" % format(n - most, ",") if n > most else "")
+
+
+def lv_fwd_text(f):
+    """Forwarded requests, in words: 'forwarded requests (this member does not own the key: it asked 10.0.0.2:5701)'."""
+    to = [a for a, _n in f.get("to", ()) if a]
+    who = " and ".join(to[:2]) + (" and %s more" % (len(to) - 2) if len(to) > 2 else "") if to else "the member that owns it"
+    return "forwarded requests (this member does not own the key: it asked %s, and %s it got %s in the heap too)" % (
+        who, "the answer" if f["n"] == 1 else "the %s answers" % format(f["n"], ","), "is" if f["n"] == 1 else "are")
+
+
+def lv_where_text(g, conns, most=3):
+    """Where a group's copies are, in words: '180 being written to 180 connections (10.0.0.1:5701, ...)'."""
+    out = []
+    for kind, n, nconn, rows in g.get("where", ())[:most]:
+        t = LV_WHERE_TEXT.get(kind)
+        if not t:
+            continue
+        if nconn > 1 and t[1]:
+            s = t[1] % format(nconn, ",")
+        elif nconn == 1 and rows and rows[0] < len(conns):
+            s = t[0] + " " + (conns[rows[0]]["remote"] or "a connection")
+        else:
+            s = t[0] + (" a connection" if nconn else "")
+        out.append("%s %s" % (format(n, ","), s))
+    return ", ".join(out)
 
 
 def lv_text(d):
@@ -9444,9 +10750,29 @@ def lv_text(d):
         g = lv["groups"][0]
         parts.append("%s byte[] of %s (%s with the same content)" % (format(g["n"], ","), human_size(g["len"]), format(g["same"], ","))
                      if g["n"] > 1 else "the largest byte[]: %s" % human_size(g["len"]))
-    q = lv["queues"][0] if lv["queues"] else None
-    if q and q["bytes"] >= 1 << 20:
-        parts.append("%s message(s), %s queued to %s" % (format(q["n"], ","), human_size(q["bytes"]), q["remote"] or "a connection"))
+        if g.get("maps"):
+            m = g["maps"][0]
+            parts[-1] += ", in %s %s" % (m[0], m[1]) if m[1] else ", in several data structures"
+        if g.get("dsame"):
+            parts[-1] += ", %s of them garbage" % format(g["dsame"], ",")
+        t = lv_times_text(g.get("times"))
+        if t:
+            parts[-1] += ", " + t
+        c = lv_clients_text(g.get("asked"))
+        if c:
+            parts[-1] += (" " if t else ", asked for ") + c
+        elif (g.get("asked") or {}).get("gone"):
+            parts[-1] += ", who asked for them is no longer in the dump"
+        f = (g.get("asked") or {}).get("fwd")
+        if f:
+            parts[-1] += ", " + lv_fwd_text(f)
+    cx = lv.get("cx")
+    if cx and cx["n"]:
+        parts.append("%s connection%s, %s in their buffers" % (format(cx["n"], ","), "" if cx["n"] == 1 else "s", human_size(cx["in"][2] + cx["out"][2])))
+    q = max(lv["conns"], key=lambda r: r["bytes"] + r["wr"][1]) if lv["conns"] else None
+    if q and q["bytes"] + q["wr"][1] >= 1 << 20:
+        parts.append("%s message(s), %s to send to %s" % (format(q["n"] + q["wr"][0], ","), human_size(q["bytes"] + q["wr"][1]),
+                                                       q["remote"] or "a connection"))
     elif lv["queued"][0]:
         parts.append("%s message(s) queued, %s" % (format(lv["queued"][0], ","), human_size(lv["queued"][1])))
     return "; ".join(parts) or "no byte[] of %s or more, nothing queued" % human_size(lv["min"])
@@ -9507,6 +10833,23 @@ HS_SQL_FOCUS = frozenset((HS_SQL_REG, "com.hazelcast.jet.sql.impl.processors.Roo
                           "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask"))
 HS_SQL_ROW = "com.hazelcast.sql.impl.row.JetSqlRow"
 HS_SQL_ROWS = 2                 # rows sampled per cursor for the size of a row (HS_SAMPLES cursors at most)
+# the data structures' storage on a member (each instance an owner in the exact pass, one per data structure): (class,
+# kind, the field with its name); the instances that count as entries; a connection's pipelines (an owner each)
+HS_DS = (("com.hazelcast.map.impl.recordstore.AbstractRecordStore", "map", "name"),
+         ("com.hazelcast.map.impl.MapContainerImpl", "map", "name"),
+         ("com.hazelcast.map.impl.MapContainer", "map", "name"),
+         ("com.hazelcast.cache.impl.AbstractCacheRecordStore", "cache", "name"),
+         ("com.hazelcast.replicatedmap.impl.record.AbstractBaseReplicatedRecordStore", "replicated map", "name"),
+         ("com.hazelcast.multimap.impl.MultiMapContainerSupport", "multimap", "name"),
+         ("com.hazelcast.collection.impl.queue.QueueContainer", "queue", "name"),
+         ("com.hazelcast.collection.impl.collection.CollectionContainer", "list", "name"),
+         ("com.hazelcast.ringbuffer.impl.RingbufferContainer", "ringbuffer", "objectNamespace"))
+HS_DS_ENTRIES = ("com.hazelcast.internal.util.ConcurrentReferenceHashMap$HashEntry", "com.hazelcast.util.ConcurrentReferenceHashMap$HashEntry",
+                 "com.hazelcast.replicatedmap.impl.record.ReplicatedRecord", "com.hazelcast.multimap.impl.MultiMapRecord",
+                 "com.hazelcast.collection.impl.queue.QueueItem", "com.hazelcast.collection.impl.collection.CollectionItem")
+HS_PIPES = ("com.hazelcast.internal.networking.nio.NioInboundPipeline", "com.hazelcast.internal.networking.nio.NioOutboundPipeline")
+HS_HEAPDATA = "com.hazelcast.internal.serialization.impl.HeapData"
+HS_DS_ROWS = 300                # data structures listed at most
 HS_CP_WORDS = {"semaphore": "semaphore", "lock": "FencedLock", "countdownlatch": "CountDownLatch", "atomiclong": "AtomicLong",
                "atomicref": "AtomicReference"}
 HS = {}                         # per process: what a walk needs (set in the parent and, by the pool's initializer, in the workers)
@@ -10831,6 +12174,50 @@ def hs_cp(fd, hm, caps, count_of, est, ref, ahdr):
     return {"regs": out, "kinds": sorted(kinds.values(), key=lambda k: -k["bytes"]), "atomic": atomics, "bytes": total}
 
 
+def hs_ds_kind(hm, cid):
+    """(kind, name field) when the class holds a data structure's storage (HS_DS), else None."""
+    for cls, kind, fld in HS_DS:
+        if hm.is_sub(cid, cls):
+            if kind == "list" and hm.cname(cid).endswith("SetContainer"):
+                kind = "set"
+            return kind, fld
+    return None
+
+
+def hs_stores(fd, hm, caps):
+    """The data structures' storage objects (every instance of HS_DS's classes): [(id, kind, name)], and the
+    connections' pipelines: [(id, inbound)]."""
+    ds, pipes = [], []
+    for cid, items in caps.items():
+        cn = hm.cname(cid)
+        if cn in HS_PIPES:
+            pipes.extend((oid, cn.endswith("InboundPipeline")) for oid, _d in items)
+            continue
+        k = hs_ds_kind(hm, cid)
+        if k is None:
+            continue
+        kind, fld = k
+        for oid, data in items:
+            v = hm.value(cid, data, fld)
+            if not v:
+                continue
+            if fld == "objectNamespace":        # a ringbuffer: of a reliable topic, of a map's or cache's event journal
+                svc, nm = fd.string(fd.val(v, "service")), fd.string(fd.val(v, "objectName"))
+                if nm is None:
+                    continue
+                if svc and "ringbuffer" not in svc.lower():
+                    kind = "event journal of a " + ("cache" if "cache" in svc.lower() else "map")
+                elif nm.startswith("_hz_rb_"):
+                    kind, nm = "reliable topic", nm[7:]
+                ds.append((oid, kind, nm))
+                kind = k[0]
+                continue
+            nm = fd.string(v)
+            if nm is not None:
+                ds.append((oid, kind, nm))
+    return ds, pipes
+
+
 def hs_list(fd, oid, depth=0):
     """The elements of a List (ArrayList, an unmodifiable or synchronized wrapper, Arrays.asList, List.of): ids."""
     o = fd.inst(oid) if oid else None
@@ -11288,6 +12675,7 @@ HX_STEPS = 500000
 HX_CACHE = 4096                 # stretches the main process keeps read, then
 HX_LIVE = 0x8000
 HX_SHARED = 0xFFFF              # an object two owners reach (or the GC roots and an owner)
+HX_MULTI = 0xFFFE               # a serialized value or an array that two data structures hold
 HX = {}
 
 
@@ -11343,12 +12731,14 @@ def hx_refoffs(hm):
     return out
 
 
-def hx_setup(path, ids, est, ref, ahdr, refoffs, classes, cand, st, groups, route, block, fixed=None):
+def hx_setup(path, ids, est, ref, ahdr, refoffs, classes, cand, st, groups, route, block, fixed=None, ds=None):
     hs_setup(path, ids, {}, {}, ref, ahdr, False, block)
     idc = "Q" if ids == 8 else "I"
     HX.clear()
+    mlo, mhi, sticky, ecls, mcls = ds or (0, 0, frozenset(), frozenset(), frozenset())
     HX.update(path=path, ids=ids, idc=idc, est=est, ref=ref, ahdr=ahdr, refoffs=refoffs, classes=classes, cand=cand, st=st,
-              groups=groups, route=route, fixed=fixed or {}, u_id=struct.Struct(">" + idc).unpack_from,
+              groups=groups, route=route, fixed=fixed or {}, mlo=mlo, mhi=mhi, sticky=sticky, ecls=ecls, mcls=mcls,
+              u_id=struct.Struct(">" + idc).unpack_from,
               u_inst=struct.Struct(">%sI%sI" % (idc, idc)).unpack_from, u_oarr=struct.Struct(">%sII%s" % (idc, idc)).unpack_from,
               u_parr=struct.Struct(">%sIIB" % idc).unpack_from, root_len=dict((t, HS_ROOT_LEN[t] * ids + HS_ROOT_EXTRA[t]) for t in HS_ROOT_LEN))
 
@@ -11596,9 +12986,107 @@ def hx_task(job):
             dict((gg, (x.tobytes(), y.tobytes(), z.tobytes())) for gg, (x, y, z) in sent.items()), grew)
 
 
+def hx_claims(job):
+    """Once the owners are settled: the HeapData and primitive arrays that a data structure's objects refer to while
+    something else holds them too (HX_SHARED), and the data structures that do: ([(index here, owner)], {group: (ids,
+    owners)} for the ones elsewhere). job: (group, its owners)."""
+    gi, lb = job
+    labs = array.array("H")
+    labs.frombytes(lb)
+    mlo, mhi, sticky, classes = HX["mlo"], HX["mhi"], HX["sticky"], HX["classes"]
+    grp, idc, refoffs, u_id = HX["st"][3], HX["idc"], HX["refoffs"], HX["u_id"]
+    here, out = [], {}
+    with open(HX["path"], "rb") as f:
+        oids, kinds, src = hx_group(f, gi)
+        idx = None
+        for i, lab in enumerate(labs):
+            if not mlo <= lab < mhi or src[i] is None:
+                continue
+            if idx is None:
+                idx = dict(zip(oids, range(len(oids))))
+            x = src[i]
+            rs = [u_id(x, off)[0] for off in refoffs[kinds[i]]] if type(x) is bytes else x if type(x) is tuple else hx_far(f, x[0], x[1])
+            for r in rs:
+                if not r or r in classes:
+                    continue
+                j = idx.get(r)
+                if j is not None:
+                    if labs[j] == HX_SHARED and (kinds[j] < 0 or kinds[j] in sticky):
+                        here.append((j, lab))
+                    continue
+                done = None
+                for s_ in hx_where(r):
+                    gg = grp[s_]
+                    if gg == gi or gg == done:
+                        continue
+                    done = gg
+                    box = out.get(gg)
+                    if box is None:
+                        box = out[gg] = (array.array(idc), array.array("H"))
+                    box[0].append(r)
+                    box[1].append(lab)
+    return gi, here, dict((gg, (a.tobytes(), b.tobytes())) for gg, (a, b) in out.items())
+
+
+def hx_stick(job):
+    """The claims on one group's objects (hx_claims): a HeapData or a primitive array held by HX_SHARED that one data
+    structure refers to is that data structure's (HX_MULTI when two do), and a HeapData's byte[] with it: (group, its
+    owners, {group: (ids, owners)} of the byte[] elsewhere)."""
+    gi, lb, here, ids_b, labs_b, prev_b = job
+    labs = array.array("H")
+    labs.frombytes(lb)
+    sticky, classes = HX["sticky"], HX["classes"]
+    grp, idc, refoffs, u_id = HX["st"][3], HX["idc"], HX["refoffs"], HX["u_id"]
+    prev = array.array("B")                 # 1: an owner this fix-up gave (it can still become HX_MULTI)
+    prev.frombytes(prev_b)
+    out = {}
+    with open(HX["path"], "rb") as f:
+        oids, kinds, src = hx_group(f, gi)
+        idx = dict(zip(oids, range(len(oids))))
+        ids, ls = array.array(idc), array.array("H")
+        ids.frombytes(ids_b)
+        ls.frombytes(labs_b)
+        work = list(here) + [(idx[r], lab) for r, lab in zip(ids, ls) if r in idx]
+        while work:
+            j, lab = work.pop()
+            a = labs[j]
+            if not (kinds[j] < 0 or kinds[j] in sticky):
+                continue
+            if a == HX_SHARED:
+                nl = lab
+            elif prev[j] and a != lab and a != HX_MULTI:
+                nl = HX_MULTI
+            else:
+                continue
+            labs[j] = nl
+            prev[j] = 1
+            x = src[j]                      # a HeapData: its byte[] goes with it
+            if x is None or kinds[j] < 0:
+                continue
+            rs = [u_id(x, off)[0] for off in refoffs[kinds[j]]] if type(x) is bytes else ()
+            for r in rs:
+                if not r or r in classes:
+                    continue
+                k = idx.get(r)
+                if k is not None:
+                    work.append((k, nl))
+                    continue
+                for s_ in hx_where(r):
+                    gg = grp[s_]
+                    if gg != gi:
+                        box = out.get(gg)
+                        if box is None:
+                            box = out[gg] = (array.array(idc), array.array("H"))
+                        box[0].append(r)
+                        box[1].append(nl)
+                        break
+    return gi, labs.tobytes(), prev.tobytes(), dict((gg, (a.tobytes(), b.tobytes())) for gg, (a, b) in out.items())
+
+
 def hx_sum(job):
     """A group's share of the answer: (live objects, live bytes, {bit: [objects, bytes, {kind: bytes}, {candidate
-    class: instances}]}, {candidate class: live instances}, {owner: [objects, bytes]})."""
+    class: instances}]}, {candidate class: live instances}, {owner: [objects, bytes]}, {owner: entries (HS_DS_ENTRIES
+    instances)}, {large byte[] id: its owner, -1 when garbage})."""
     gi, mb, lb = job
     masks = array.array("H")
     masks.frombytes(mb)
@@ -11606,16 +13094,26 @@ def hx_sum(job):
     if lb:
         labs = array.array("H")
         labs.frombytes(lb)
-    cand = HX["cand"]
+    cand, ecls, mcls = HX["cand"], HX["ecls"], HX["mcls"]
     full = 0
     for b in cand.values():
         full |= b
     with open(HX["path"], "rb") as f:
-        _oids, kinds, sizes = hx_group(f, gi, False)
+        oids, kinds, sizes = hx_group(f, gi, False)
     ln = lb_ = 0
-    per, alive, owned = {}, {}, {}
+    per, alive, owned, ents, big, bigs, deadm = {}, {}, {}, {}, {}, {}, []
     for i, m in enumerate(masks):
+        if kinds[i] == -8 and sizes[i] >= LV_MIN:           # a large byte[]: who holds it, or garbage
+            lab = (labs[i] if labs is not None else 0) if m & HX_LIVE else -1
+            big[oids[i]] = lab
+            x = bigs.get(lab)
+            if x is None:
+                x = bigs[lab] = [0, 0]
+            x[0] += 1
+            x[1] += sizes[i]
         if not m & HX_LIVE:
+            if kinds[i] in mcls:                            # a client message that is garbage
+                deadm.append(oids[i])
             continue
         sz = sizes[i]
         ln += 1
@@ -11628,6 +13126,8 @@ def hx_sum(job):
                     o = owned[lab] = [0, 0]
                 o[0] += 1
                 o[1] += sz
+                if kinds[i] in ecls:
+                    ents[lab] = ents.get(lab, 0) + 1
         if kinds[i] in cand:
             alive[kinds[i]] = alive.get(kinds[i], 0) + 1
         miss = full & ~m
@@ -11643,7 +13143,7 @@ def hx_sum(job):
             p[2][k] = p[2].get(k, 0) + sz
             if k in cand:
                 p[3][k] = p[3].get(k, 0) + 1
-    return gi, ln, lb_, per, alive, owned
+    return gi, ln, lb_, per, alive, owned, ents, big, bigs, deadm
 
 
 def hx_direct(f, work, masks, labs, cache, deadline):
@@ -11688,16 +13188,21 @@ def hx_direct(f, work, masks, labs, cache, deadline):
     return True
 
 
-def hx_exact(path, hm, blocks, seeds, cands, inst, est, ref, ahdr, block, jobs, deadline, note=None, fixed=None):
+def hx_exact(path, hm, blocks, seeds, cands, inst, est, ref, ahdr, block, jobs, deadline, note=None, fixed=None, ds=None):
     """What the instances of each candidate class keep alive, exactly: {rows, live: [objects, bytes], rounds, secs,
-    owned}, or None when the time is up. cands: class ids (15 at most); inst: instances per class id. fixed: object id
-    -> owner (1 to 65534) for sets of objects that do not overlap (the parts of an SQL cursor): owned is then {owner:
-    [objects, bytes]} of what only those objects keep alive, each object with one owner, or none when two reach it."""
+    owned, ents, big, bigs, deadm}, or None when the time is up. cands: class ids (15 at most); inst: instances per class id. fixed:
+    object id -> owner (1 to HX_MULTI - 1) for sets of objects that do not overlap (the parts of an SQL cursor, the
+    storage of a data structure, a connection's pipeline): owned is then {owner: [objects, bytes]} of what only those
+    objects keep alive, each object with one owner, or none when two reach it. ds: (first, past the last owner of a data
+    structure, the class ids of HeapData, of the entries, of the client messages): a serialized value (HeapData) or an array that a data
+    structure holds is that data structure's, even when something else holds it too (HX_MULTI: two data structures);
+    ents is {owner: entries}, big {large byte[] id: its owner, -1 when garbage}, bigs {owner or -1: [large byte[],
+    bytes]}, deadm the client messages that are garbage."""
     started = time.time()
     st, groups, route = hx_plan(blocks)
     cand = dict((cid, 1 << k) for k, cid in enumerate(cands[:15]))
     fixed = dict(fixed or {})
-    args = (path, hm.ids, est, ref, ahdr, hx_refoffs(hm), frozenset(hm.cdump), cand, st, groups, route, block, fixed)
+    args = (path, hm.ids, est, ref, ahdr, hx_refoffs(hm), frozenset(hm.cdump), cand, st, groups, route, block, fixed, ds)
     hx_setup(*args)
     idc, full = HX["idc"], HX_LIVE
     for b in cand.values():
@@ -11777,6 +13282,34 @@ def hx_exact(path, hm, blocks, seeds, cands, inst, est, ref, ahdr, block, jobs, 
                 rounds += 1
                 if note:
                     note("exact pass: round %d, %s masks in flight" % (rounds, format(sum(len(b[0]) for b in inbox.values()), ",")))
+        if fixed and HX["mlo"]:            # a value a data structure stores is its own, even when a response holds it too
+            pmap = (lambda fn, it: pool.imap_unordered(fn, it)) if pool is not None else map
+            here, inb = {}, {}
+            for gi, h, sent in pmap(hx_claims, ((gg, labs[gg].tobytes()) for gg in range(len(groups)))):
+                if h:
+                    here[gi] = h
+                for gg, (a, b) in sent.items():
+                    box = inb.setdefault(gg, (array.array(idc), array.array("H")))
+                    box[0].frombytes(a)
+                    box[1].frombytes(b)
+            prev = [bytes(g[2]) for g in groups]
+            todo = set(here) | set(inb)
+            while todo:
+                if time.time() > deadline:
+                    return None
+                jobs_ = [(gg, labs[gg].tobytes(), here.pop(gg, []), inb[gg][0].tobytes() if gg in inb else b"",
+                          inb[gg][1].tobytes() if gg in inb else b"", prev[gg]) for gg in sorted(todo)]
+                inb = {}
+                for gi, lb, pv, sent in pmap(hx_stick, jobs_):
+                    x = array.array("H")
+                    x.frombytes(lb)
+                    labs[gi] = x
+                    prev[gi] = pv
+                    for gg, (a, b) in sent.items():
+                        box = inb.setdefault(gg, (array.array(idc), array.array("H")))
+                        box[0].frombytes(a)
+                        box[1].frombytes(b)
+                todo = set(inb)
         jobs_ = ((gg, masks[gg].tobytes(), labs[gg].tobytes() if fixed else b"") for gg in range(len(groups)))
         parts = list(pool.imap_unordered(hx_sum, jobs_) if pool is not None else map(hx_sum, jobs_))
     finally:
@@ -11784,8 +13317,16 @@ def hx_exact(path, hm, blocks, seeds, cands, inst, est, ref, ahdr, block, jobs, 
             pool.terminate()
             pool.join()
     live_n = live_b = 0
-    per, alive, owned = {}, dict((cid, 0) for cid in cand), {}
-    for _gi, ln, lb, p, al, ow in parts:
+    per, alive, owned, ents, big, bigs, deadm = {}, dict((cid, 0) for cid in cand), {}, {}, {}, {}, set()
+    for _gi, ln, lb, p, al, ow, en, bg, bs, dm in parts:
+        big.update(bg)
+        deadm.update(dm)
+        for k, v in en.items():
+            ents[k] = ents.get(k, 0) + v
+        for k, (n, sz) in bs.items():
+            x = bigs.setdefault(k, [0, 0])
+            x[0] += n
+            x[1] += sz
         live_n += ln
         live_b += lb
         for b, (n, sz, kinds, ins) in p.items():
@@ -11823,7 +13364,7 @@ def hx_exact(path, hm, blocks, seeds, cands, inst, est, ref, ahdr, block, jobs, 
         r.pop("cid", None)
     rows.sort(key=lambda r: -r["bytes"])
     return {"rows": rows, "live": [live_n, live_b], "rounds": rounds, "direct": direct, "groups": len(groups), "most": most,
-            "secs": round(time.time() - started, 1), "owned": owned}
+            "secs": round(time.time() - started, 1), "owned": owned, "ents": ents, "big": big, "bigs": bigs, "deadm": deadm}
 
 
 def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=None):
@@ -11895,7 +13436,7 @@ def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=Non
         cn = hm.cname(cid)
         if hm.is_sub(cid, "java.lang.Thread") or cn.startswith("com.hazelcast.cp.internal.") and (
                 hm.is_sub(cid, HS_CP_REG) or hm.is_sub(cid, HS_CP_SVC) or hm.is_sub(cid, HS_CP_ATOMIC) or hm.is_sub(cid, HS_CP_SNAP)) or cn in HS_SQL_FOCUS or \
-                cn.startswith("com.hazelcast.") and cn.endswith(".QueryClientStateRegistry"):
+                cn.startswith("com.hazelcast.") and (cn.endswith(".QueryClientStateRegistry") or cn in HS_PIPES or exact and hs_ds_kind(hm, cid)):
             focus[cid] = HS_ALL
         elif not cn.startswith(HS_JDK):
             focus[cid] = few
@@ -12080,28 +13621,70 @@ def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=Non
             floor = max(2000, objects // 5000)
             cands = [cid for n, cid in sorted(((n, cid) for cid, n in T.inst.items() if n >= floor and not hm.cname(cid).startswith(HS_JDK)),
                                               reverse=True)[:HS_OWNERS]]
-            fixed = {}
-            for k, c in enumerate(out["sql"]["_curs"][:HX_SHARED - 1] if out.get("sql") else (), 1):
+            fixed, ncur = {}, 0
+            for k, c in enumerate(out["sql"]["_curs"][:HX_MULTI - 1] if out.get("sql") else (), 1):
                 for oid in c["own"]:            # the parts of each SQL cursor: its result producer, its light job
                     fixed.setdefault(oid, k)
+                ncur = k
+            try:                                # the data structures' storage, the connections' pipelines
+                stores, pipes = fd.run(lambda: hs_stores(fd, hm, caps))
+            except soft as e:
+                stores, pipes = [], []
+                warn("cannot read the data structures of %s: %s" % (path, e))
+            mlo = nxt = ncur + 1                # an owner per data structure (all of a map's record stores and its
+            dsl, nparts, plab = {}, {}, {}      # container), then one per pipeline
+            for oid, kind, name in sorted(stores, key=lambda x: (x[1], x[2])):
+                lab = dsl.get((kind, name))
+                if lab is None:
+                    if nxt >= HX_MULTI:
+                        continue
+                    lab = dsl[(kind, name)] = nxt
+                    nxt += 1
+                if fixed.setdefault(oid, lab) == lab:
+                    nparts[lab] = nparts.get(lab, 0) + 1
+            mhi = nxt
+            for oid, inbound in pipes:
+                if nxt >= HX_MULTI:
+                    break
+                if oid not in fixed:
+                    fixed[oid] = nxt
+                    plab[nxt] = oid
+                    nxt += 1
+            ds = (mlo if dsl else 0, mhi if dsl else 0, frozenset(cid for cid in hm.cdump if dsl and hm.is_sub(cid, HS_HEAPDATA)),
+                  frozenset(cid for cid in hm.cdump if dsl and any(hm.is_sub(cid, c) for c in HS_DS_ENTRIES)),
+                  frozenset(cid for cid in hm.cdump if hm.cname(cid) == "com.hazelcast.client.impl.protocol.ClientMessage"))
             if cands or fixed:
                 if progress:
                     progress("exact pass over %s objects for %d classes%s (about %s of memory; at most %d min)" % (
-                        format(objects, ","), len(cands), " and %d SQL cursors" % len(out["sql"]["_curs"]) if fixed else "",
+                        format(objects, ","), len(cands), "".join(", %s %s" % (format(n, ","), w) for n, w in (
+                            (ncur, "SQL cursors"), (len(dsl), "data structures"), (len(plab), "connection pipelines")) if n),
                         human_size((4 if fixed else 2) * objects + 64 * len(blocks) // 6), exact))
                 try:
-                    keep = hx_exact(path, hm, blocks, seeds, cands, T.inst, est, ref, ahdr, block, jobs, time.time() + 60 * exact, progress, fixed)
+                    keep = hx_exact(path, hm, blocks, seeds, cands, T.inst, est, ref, ahdr, block, jobs, time.time() + 60 * exact, progress, fixed, ds)
                 except (OSError, struct.error, IndexError, KeyError, TypeError, ValueError, MemoryError) as e:
                     keep = None
                     warn("cannot work out exactly what holds the heap in %s: %s" % (path, e))
                 if keep is not None:
-                    owned = keep.pop("owned", {})
-                    if fixed:                   # what each cursor keeps alive, exactly
+                    owned, ents, bigl, bigs = keep.pop("owned", {}), keep.pop("ents", {}), keep.pop("big", {}), keep.pop("bigs", {})
+                    deadm = keep.pop("deadm", set())
+                    if ncur:                    # what each cursor keeps alive, exactly
                         for k, c in enumerate(out["sql"]["_curs"], 1):
                             c["bytes"] = owned.get(k, [0, 0])[1]
                             c["fly"] = 0.0
                         out["sql"]["exact"] = True
                         hs_sql_sum(out["sql"])
+                    if dsl:                     # what each data structure keeps alive, exactly
+                        rows = []
+                        for (kind, name), lab in dsl.items():
+                            o, b = owned.get(lab, [0, 0]), bigs.get(lab, [0, 0])
+                            rows.append({"kind": kind, "name": name, "parts": nparts.get(lab, 0), "n": o[0], "b": o[1],
+                                         "e": ents.get(lab, 0), "big": b})
+                        rows.sort(key=lambda r: (-r["b"], r["kind"], r["name"]))
+                        out["maps"] = {"rows": rows[:HS_DS_ROWS], "nds": len(rows), "multi": owned.get(HX_MULTI, [0, 0]),
+                                       "bmulti": bigs.get(HX_MULTI, [0, 0]), "dead": bigs.get(-1, [0, 0]), "secs": keep["secs"],
+                                       "total": [sum(r["n"] for r in rows), sum(r["b"] for r in rows)], "live": keep["live"]}
+                    out["_lvx"] = {"big": bigl, "deadm": deadm, "live": keep["live"][1], "ds": dict((lab, [kind, name]) for (kind, name), lab in dsl.items()),
+                                   "pipes": dict((oid, owned[lab] + [1] if lab in owned else [0, 0, 0]) for lab, oid in plab.items())}
                     if keep["rows"]:
                         out["keep"] = keep
                 else:
@@ -12133,6 +13716,11 @@ def hprof_scan(path, seconds=120, jobs=None, note=None, exact=None, progress=Non
         sc["timed_out"] = fd.timed_out or fd.short
     finally:
         fd.close()
+    windows = [(t - abs(per), t) for cid, items in caps.items() if hm.cname(cid) == "java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask"
+               for t, per in ((hm.value(cid, d, "time"), hm.value(cid, d, "period")) for _o, d in items) if t and per]
+    clock = hs_nano_now(windows)                    # System.nanoTime() at the dump: how old the requests in the heap are
+    if clock:
+        out.setdefault("_lvx", {})["nano"] = clock[0]
     if out.get("sql"):                              # what the exact pass needed of the cursors stays here
         for k in [k for k in out["sql"] if k.startswith("_")]:
             del out["sql"][k]
@@ -12180,6 +13768,15 @@ def keep_text(d):
     return "%s; %s of the %s in the dump reachable from the GC roots" % (
         ", ".join("%s %s (%.0f%%)" % (r["cls"].rsplit(".", 1)[-1], human_size(r["bytes"]), 100.0 * r["bytes"] / d["bytes"] if d.get("bytes") else 0)
                   for r in top) or "nothing", human_size(k["live"][1]), human_size(d["bytes"]))
+
+
+def ds_text(d):
+    """What the biggest data structures keep alive, exactly (console summary)."""
+    m = d["maps"]
+    pct = lambda b: " (%.0f%%)" % (100.0 * b / d["bytes"]) if d.get("bytes") else ""
+    return "%s; %s in %d data structure%s%s" % (
+        ", ".join("%s %s %s, %s entr%s%s" % (r["kind"], r["name"], human_size(r["b"]), format(r["e"], ","), "y" if r["e"] == 1 else "ies", pct(r["b"]))
+                  for r in m["rows"][:3]), human_size(m["total"][1]), m["nds"], "" if m["nds"] == 1 else "s", pct(m["total"][1]))
 
 
 def hs_cp_text(d):
@@ -12407,7 +14004,8 @@ def export_dumps(text_files, heap_paths, members, lms, ctx, args, root):
                     sc["scan"]["secs"], sc["scan"]["jobs"], "" if sc["scan"]["jobs"] == 1 else "es",
                     "" if not sc["partial"] else ": cut by --heap-seconds at %d%%" % (100 * sc["scan"]["walked"] // max(1, sc["scan"]["data"]))))
             try:                            # in file order: the large values, the threads waiting on Hazelcast calls
-                h = read_hprof(path, time.time() + deadline_s, extra_seconds=deadline_s, oome_name=sc is None)
+                h = read_hprof(path, time.time() + deadline_s, extra_seconds=deadline_s, oome_name=sc is None,
+                               lvx=sc.pop("_lvx", None) if sc is not None else None)
             except (OSError, EOFError, struct.error, IndexError, zlib.error) as e:
                 warn("cannot read the heap dump %s: %s" % (path, e))
             if sc is not None:
@@ -12488,7 +14086,8 @@ def build_arg_parser():
                     "kill -3 output, jcmd) and heap dumps (.hprof) are marked on the time charts, matched to their member\n"
                     "or client, and get a Dumps tab: same-stack thread groups, locks, deadlocks; a heap class histogram;\n"
                     "threads parked forever on Hazelcast calls whose future already holds its result (lost wake-ups);\n"
-                    "large values: copies of one value, the connections' outbound queues, their clients and requests.\n"
+                    "large values: where each copy is (a map, a connection's queue, a client call...), the connections'\n"
+                    "buffers and messages, their clients and requests; with the exact pass, what each map keeps alive.\n"
                     "A plain .hprof is read in full over worker processes: whether it was written at an OutOfMemoryError and\n"
                     "the failing thread's stack with what it worked on, how full the heap was, a file cut short, the CP\n"
                     "Subsystem's registries (objects alive, destroyed names kept, snapshot copies), what the objects hold.\n"
@@ -12501,7 +14100,7 @@ def build_arg_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input_dir", help="directory with the diagnostics files, member and client logs (also exported as "
                                       "CSV), GC logs, thread and heap dumps (searched recursively; .gz too)")
-    ap.add_argument("output_dir", nargs="?", default="hz-diag-report",
+    ap.add_argument("output_dir", nargs="?", default=None,
                     help="where report.html goes (default ./hz-diag-report)")
     ap.add_argument("-m", "--member", action="append", metavar="HOST[:PORT]",
                     help="only these members (repeatable); a client by its name (hz.client_1), or 'client' for "
@@ -12529,11 +14128,15 @@ def build_arg_parser():
     ap.add_argument("--heap-estimate", dest="heap_exact", action="store_false", default=True,
                     help="estimate what the instances of the most numerous classes and the SQL cursors left open hold, from a "
                          "sample, instead of working it out exactly over the whole object graph of a plain .hprof (the default: "
-                         "their retained size, as Eclipse MAT has it; several more readings of the dump, and about 2 bytes of "
-                         "memory per object, 4 with SQL cursors)")
+                         "their retained size, as Eclipse MAT has it; and what each map, connection and SQL cursor keeps alive: "
+                         "several more readings of the dump, and about 4 bytes of memory per object)")
     ap.add_argument("--heap-exact", dest="heap_exact", action="store_true", help=argparse.SUPPRESS)     # the default since 2.26.0
     ap.add_argument("--heap-exact-minutes", type=int, default=60, metavar="N",
                     help="at most N minutes per dump for the exact figures (default 60); past it, the estimate")
+    ap.add_argument("--value", metavar="ID[@OFFSET]",
+                    help="instead of a report: write a large value of the report (a byte[] of a heap dump, as its Large "
+                         "values card gives it) to value-ID.bin, and what is in it; input_dir is then the heap dump, "
+                         "output_dir the folder for the files (default: the current one)")
     ap.add_argument("--open", action="store_true", help="open the report in a browser when done")
     ap.add_argument("-q", "--quiet", action="store_true", help="don't print progress")
     ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -12548,6 +14151,10 @@ def main(argv=None):
             pass
     args = build_arg_parser().parse_args(argv)
     try:
+        if args.value:
+            return value_main(args)
+        if args.output_dir is None:
+            args.output_dir = "hz-diag-report"
         return run(args)
     except UsageError as e:
         sys.stderr.write("error: %s\n" % e)
@@ -13096,6 +14703,8 @@ def run(args):
                 p("             large values: " + lv_text(d))
             if d.get("sql"):
                 p("             SQL cursors left open: " + sql_text(d))
+            if d.get("maps") and d["maps"]["rows"]:
+                p("             data structures (exact): " + ds_text(d))
             if d.get("keep"):
                 p("             kept alive (exact): " + keep_text(d))
     p("\nWrote %s (%s; read %s in %.1f s, total %.1f s)" % (report, human_size(size), human_size(total), parsed_s, took))
@@ -13113,8 +14722,8 @@ def wq_heap(dumps, r):
     for d in dumps:
         if d["k"] != "heap" or not d.get("lv") or (d["m"] >= 0 and d["m"] != r["m"]):
             continue
-        for q in d["lv"]["queues"]:
-            if q["remote"] and q["remote"] == r["remote"] and (not q["local"] or not r["local"] or q["local"] == r["local"]):
+        for q in d["lv"].get("conns", ()):
+            if (q["n"] or q["wr"][0]) and q["remote"] and q["remote"] == r["remote"] and (not q["local"] or not r["local"] or q["local"] == r["local"]):
                 return d, q
     return None, None
 
@@ -13282,6 +14891,12 @@ details.files ul { margin: 6px 0 0; padding-left: 18px; max-height: 260px; overf
 .card.alert-div, .logsec .card.alert-div { border-color: var(--div); box-shadow: inset 3px 0 0 var(--div); }
 pre.sample { font-family: var(--mono); font-size: 11.5px; line-height: 1.5; background: var(--chip); color: var(--ink);
   border-radius: 8px; padding: 10px 12px; margin: 8px 0 0; overflow: auto; max-height: 380px; white-space: pre; }
+.lvget { margin: 4px 0 10px; white-space: normal; max-width: 1100px; }
+.lvget p { white-space: normal; }
+.lvget-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0; }
+.lvget-row .hint { margin: 0; }
+.lvget-cmd { font-family: var(--mono); font-size: 11.5px; background: var(--chip); color: var(--ink); border-radius: 6px; padding: 4px 8px;
+  overflow-wrap: anywhere; white-space: pre-wrap; max-width: 100%; }
 .lvl-E { color: var(--stuck); font-weight: 600; }
 .lvl-W { color: var(--warn); font-weight: 600; }
 .lvl-N { color: var(--native); font-weight: 600; }
@@ -13897,22 +15512,34 @@ details.sect p { color: var(--ink-2); font-size: 13px; margin: 8px 0; }
         reachable with that bit unset is what the class keeps alive. Workers take the dump in parts of 16 MB, round after
         round, passing the bits along the references inside a part and sending the rest on; when few are left in flight
         (a chain that hops across the heap), the main process follows them itself. It costs several more readings of the
-        dump and about 2 bytes of memory per object, and stops after <code>--heap-exact-minutes</code> (60 by default),
+        dump and about 4 bytes of memory per object, and stops after <code>--heap-exact-minutes</code> (60 by default),
         leaving the estimate. The card then also says how much of the dump is garbage (unreachable).</li>
-      <li><b>Large values</b> (heap dumps): every <code>byte[]</code> of 64 KB or more, grouped by length; copies are told
-        apart by their content at their start, middle and end (4 KB each; a checksum of all of it in a <code>.gz</code>
-        dump). What holds each one: a client message's frame (<code>ClientMessage$Frame.content</code>), a member
-        <code>Packet</code>, a <code>HeapData</code> (a serialized key or value), or something else (open it in Eclipse
-        MAT: Path To GC Roots). A value held by a frame or a HeapData is Hazelcast's serialized form: its serializer
-        (Java Serializable and the class, Compact and its type, IdentifiedDataSerializable factory and class id, JSON,
-        String...) is read from its first bytes. Each connection's outbound queue (<code>NioOutboundPipeline</code>:
-        <code>writeQueue</code> and <code>priorityWriteQueue</code>, what this JVM has not written to it yet) is walked:
-        its messages, their type (the client protocol's message type in their first frame: <code>Map.Get
-        response</code>), correlation ids and bytes; the connection (<code>TcpServerConnection</code>: its type and
-        address), the client (<code>ClientEndpointImpl</code>: name, version, uuid) and the requests of that connection
-        still in the heap (message tasks: the data structure's name and the key). Red when one value has 10 copies or
-        more adding up to 64 MB or more, or a connection has 64 MB or more queued. The object addresses go in MAT's
-        OQL (<code>SELECT * FROM OBJECTS 0x…</code>) to see the rest: retained sizes, paths to GC roots.</li>
+      <li><b>Large values and connections</b> (heap dumps): every <code>byte[]</code> of 64 KB or more, grouped by length;
+        copies are told apart by their content at their start, middle and end (4 KB each; a checksum of all of it in a
+        <code>.gz</code> dump). Where each one is: a client message's frame (<code>ClientMessage$Frame.content</code>) in a
+        connection's outbound queue (<code>NioOutboundPipeline</code>: <code>writeQueue</code>, <code>priorityWriteQueue</code>),
+        being written (the encoder's message: <code>ClientMessageEncoder.message</code>, <code>PacketEncoder.packet</code>),
+        being read (<code>ClientMessageReader</code>, the fragments of a message, <code>PacketIOHelper.payload</code>), kept by
+        a client call (<code>ClientInvocationFuture</code>: its response, and its request), a message task's request, a
+        connection's buffer (the <code>ByteBuffer</code>s of the pipelines and their handlers), a member <code>Packet</code>,
+        a <code>HeapData</code>. A value held by a frame or a HeapData is Hazelcast's serialized form: its serializer (Java
+        Serializable and the class, Compact and its type, IdentifiedDataSerializable factory and class id, JSON, String...)
+        is read from its first bytes. A response is matched with the request it answers (the client call's, or the message
+        task of its connection with the same correlation id), whose second frame names the data structure. The messages
+        are decoded from their first frame (message type, correlation id); the connection (<code>TcpServerConnection</code>:
+        its type and address), the client (<code>ClientEndpointImpl</code>: name, version, uuid). With the exact pass (a
+        plain <code>.hprof</code>): which data structure's storage holds each value (a <code>HeapData</code> or an array
+        that one holds while a response holds it too counts for that one), which copies and messages are garbage, and what
+        each connection's pipelines keep alive on their own. Red when one value has 10 copies or more adding up to
+        64 MB or more (garbage ones too: when their requests were made is read from the operations and calls still in the dump),
+        a connection has 64 MB or more to send, or the connections' buffers take a fifth of the heap and
+        256 MB or more. The value itself is not in the report: the page reads its bytes from the dump file you choose
+        (<code>File.slice</code>, on this computer), or <code>--value</code> writes them. The object addresses go in MAT's
+        OQL (<code>SELECT * FROM OBJECTS 0x…</code>).</li>
+      <li><b>Maps and other data structures</b> (heap dumps, the exact pass): the storage of each map, cache, replicated
+        map, multimap, queue, list, set and ringbuffer (its record stores and its container, by name) is one owner: what
+        the GC roots reach only through it is what it keeps alive, with its entries
+        (<code>ConcurrentReferenceHashMap$HashEntry</code>, <code>QueueItem</code>...) and its byte arrays of 64 KB or more.</li>
       <li><b>Outbound write queues</b> (Network tab): <code>tcp.connection.out.writeQueuePendingBytes</code> and
         <code>priorityWriteQueuePendingBytes</code> (added up), and <code>writeQueueSize</code>, of each connection
         (<code>pipelineId=/local-&gt;/remote</code>): what this member has not written to that connection yet. They stay
@@ -14179,11 +15806,12 @@ function wqHeap(r) {                    // [dump index, queue index] of a heap d
   for (let i = 0; i < DUMPS.length; i++) {
     const d = DUMPS[i];
     if (d.k !== "heap" || !d.lv || (d.m >= 0 && d.m !== r.m)) continue;
-    const qi = d.lv.queues.findIndex(q => q.remote && q.remote === r.remote && (!q.local || !r.local || q.local === r.local));
+    const qi = (d.lv.conns || []).findIndex(q => (q.n || q.wr[0]) && q.remote && q.remote === r.remote && (!q.local || !r.local || q.local === r.local));
     if (qi >= 0) return [i, qi];
   }
   return null;
 }
+const wqPeak = r => r.max != null ? fmtBytes(r.max) : fmtInt(r.cmax || 0) + " message" + (r.cmax === 1 ? "" : "s");   // (5.x: counts only)
 function wqRow(d, q) {                  // the diagnostics' row of a heap dump's queue: same member, same connection
   if (!WQ || !q.remote) return -1;
   return WQ.rows.findIndex(r => r.remote === q.remote && (d.m < 0 || r.m === d.m) && (!q.local || !r.local || q.local === r.local));
@@ -14259,7 +15887,7 @@ const state = { tab: "overview", member: "all", prof: "both", group: "member", q
   jetJob: null, jetSort: { key: "t0", dir: 1 }, jetVSort: { key: "k", dir: 1 },
   dragMode: "zoom", msel: null, trKind: "all", trSel: null, trSort: { key: "tot", dir: -1 }, wanPub: null, cpGroup: null,
   dumpSel: null, dumpGroup: null, dumpSort: { key: "t0", dir: 1 }, dumpLockSort: { key: "w", dir: -1 }, dumpFamSort: { key: "n", dir: -1 },
-  hzwSel: null, hzwTdSort: { key: "s", dir: 1 }, lvQ: null, lvG: null, wqSel: null, wqSort: { key: "max", dir: -1 },
+  hzwSel: null, hzwTdSort: { key: "s", dir: 1 }, lvQ: null, lvG: null, lvAll: false, wqSel: null, wqSort: { key: "max", dir: -1 }, dsSort: { key: "b", dir: -1 },
   lat: { f: 12, s: 19, t: 17 } };      // latency groups: fastest < 4.1 ms, slowest >= 524 ms, slow from 131 ms
 const selMembers = () => state.member === "all" ? MEMBERS.map((m, i) => i) : [+state.member];
 const selSet = () => new Set(selMembers());
@@ -15838,9 +17466,9 @@ function buildOverview(sec) {
       const several = new Set(over.map(r => r.m)).size > 1;
       const parts = over.slice(0, 2).map(r => (r.remote || "?") + " " + fmtBytes(r.max) + " at " + shortTime(r.tmax) + (several ? " (" + MEMBERS[r.m].label + ")" : ""));
       if (over.length > 2) parts.push(fmtInt(over.length - 2) + " more");
-      const hp = over.map(r => [r, wqHeap(r)]).filter(x => x[1]).sort((a, b) => DUMPS[b[1][0]].lv.queues[b[1][1]].bytes - DUMPS[a[1][0]].lv.queues[a[1][1]].bytes)[0];
-      if (hp) parts.push("the heap dump at " + shortTime(DUMPS[hp[1][0]].t) + " has " + fmtInt(DUMPS[hp[1][0]].lv.queues[hp[1][1]].n) + " messages (" +
-        fmtBytes(DUMPS[hp[1][0]].lv.queues[hp[1][1]].bytes) + ") queued to " + hp[0].remote);
+      const hp = over.map(r => [r, wqHeap(r)]).filter(x => x[1]).sort((a, b) => DUMPS[b[1][0]].lv.conns[b[1][1]].bytes - DUMPS[a[1][0]].lv.conns[a[1][1]].bytes)[0];
+      if (hp) parts.push("the heap dump at " + shortTime(DUMPS[hp[1][0]].t) + " has " + fmtInt(DUMPS[hp[1][0]].lv.conns[hp[1][1]].n) + " messages (" +
+        fmtBytes(DUMPS[hp[1][0]].lv.conns[hp[1][1]].bytes) + ") queued to " + hp[0].remote);
       const k = linkKpi(kpi(kp, "Outbound write queues", top ? fmtBytes(top.max) : "0 B", over.length ? fmtInt(over.length) + " connection" + (over.length === 1 ? "" : "s") +
         " with " + fmtBytes(WQ.thr[1]) + " or more waiting to be written: " + parts.join(" · ") :
         top ? "the most waiting to be written to one connection: " + (top.remote || "?") + " at " + shortTime(top.tmax) :
@@ -16020,7 +17648,7 @@ function buildOverview(sec) {
       nwq++;
       groups.push({ t: r.t1, kind: "Write queue", wq: i, seen: [r.m], text: (r.remote || "?") + " (" + wqPeer(r) + "): over " + fmtBytes(WQ.thr[1]) +
         " waiting to be written · peak " + fmtBytes(r.max) + " at " + shortTime(r.tmax) + (r.gone ? " · then the connection closed" : "") +
-        (h ? " · in the heap dump at " + shortTime(DUMPS[h[0]].t) + ": " + fmtInt(DUMPS[h[0]].lv.queues[h[1]].n) + " messages queued to it" : "") });
+        (h ? " · in the heap dump at " + shortTime(DUMPS[h[0]].t) + ": " + fmtInt(DUMPS[h[0]].lv.conns[h[1]].n) + " messages queued to it" : "") });
     });
     // OutOfMemoryError (JVM, native) and failed starts from the member logs, CP Subsystem resets
     let nmk = 0;
@@ -21208,6 +22836,7 @@ function heapDumpDetail(host, d, rerender) {
   if (d.sql) sqlHeapCard(host, d, rerender);
   if (d.hzw) hzwHeapCard(host, d, rerender);
   if (d.lv) lvHeapCard(host, d, rerender);
+  if (d.maps && d.maps.rows.length) dsCard(host, d, rerender);
   if (d.keep && d.keep.rows.length) keepCard(host, d, rerender);
   else if (d.own && d.own.length) ownCard(host, d, rerender);
   if (d.scan) heapFileCard(host, d);
@@ -21302,53 +22931,282 @@ function hzwHeapCard(host, d, rerender) {
     "(check isDone() before every park). In the logs, the warning that comes before each one carries its correlation id. " : "") +
     "Read in " + fmtInt(w.passes) + " pass" + (w.passes === 1 ? "" : "es") + " over the dump" + (w.complete ? "" : " (not complete: the time limit or the part of the dump read; some details are missing)") + ".");
 }
-// a heap dump: the large values (byte[] of 64 KB and more, by size and content), what holds them, the connections' outbound queues
-const lvData = x => x ? x.type + (x.cls ? ": " + x.cls : "") + (x.text ? " \u201c" + trimText(x.text, 90) + "\u201d" : "") : "";
-const lvPlural = (n, t) => fmtInt(n) + " " + (/(response|request|event|Packet)$/.test(t) ? t + (n === 1 ? "" : "s") : (n === 1 ? "message" : "messages") + " (" + t + ")");
-// the finding in a few words (long: what the value is, the requests still in the heap)
-function lvText(d, long) {
-  const lv = d.lv, thr = lv.thr, g = lv.groups[0], q = lv.queues[0], parts = [];
-  const pct = v => d.bytes ? " (" + Math.round(100 * v / d.bytes) + "% of the heap)" : "";
-  if (g && g.same >= thr[0] && g.same * g.len >= thr[1])
-    parts.push(fmtInt(g.same) + " copies of one " + fmtBytes(g.len) + " value" + (long && g.data ? " (" + lvData(g.data) + ")" : "") + ": " + fmtBytes(g.same * g.len) + pct(g.same * g.len));
-  if (q && q.bytes >= thr[2]) {
-    const t = q.types[0];
-    parts.push((q.walked ? "" : "at least ") + (t && t[1] >= 0.9 * q.n ? lvPlural(t[1], t[0]) : fmtInt(q.n) + " messages") + " (" + fmtBytes(q.bytes) + ") queued to " + (q.remote || "a connection") +
-      (q.type ? ", " + q.type[0] + (q.client && q.client.name ? " " + q.client.name : "") : ""));
-    const tk = long ? q.tasks.filter(r => r.name)[0] : null;
-    if (tk) parts.push("its requests still in the heap: " + (tk.op || tk.cls).replace(" request", "") + " on " + tk.name + (tk.key ? ", key " + tk.key : ""));
-  }
-  return parts.join("; ");
+// a heap dump: the large values (byte[] of 64 KB and more, by size and content) and where each copy is (stored in a data
+// structure, a message queued, being written or read, a client call's response, a connection's buffer); the connections:
+// their buffers and the messages in them
+const lvData = x => x ? x.type + (x.cls ? ": " + x.cls : "") + (x.text ? " “" + trimText(x.text, 90) + "”" : "") : "";
+// the start of a value's text as the report keeps it (up to 1,000 bytes), and how long the whole text is
+const lvTextLen = x => x && x.chars != null ? fmtInt(x.chars) + " bytes of text" : "";
+function lvDataTip(g) {
+  const x = g.data, t = x && x.text != null ? x.text : g.text;
+  if (!t) return g.names && g.names.length ? "names in it: " + g.names.join(", ") : "";
+  return (x ? x.type + (x.cls ? ": " + x.cls : "") + (x.chars != null ? ", " + lvTextLen(x) : "") + "\n" : "") + "“" + t + "”" +
+    "\n\nThe start only: click the row, then The value itself, for all of it (read from the heap dump, saved as a file).";
 }
+const lvPlural = (n, t) => fmtInt(n) + " " + (/(response|request|event|Packet)$/.test(t) ? t + (n === 1 ? "" : "s") : (n === 1 ? "message" : "messages") + " (" + t + ")");
+const lvText = d => d.lv && d.lv.alert ? d.lv.alert : "";            // the finding in a few words (the parser's)
+const LV_MIN_BYTES = 65536;
+const lvLive = g => g ? g.same - (g.dsame || 0) : 0;                  // the copies with the same content that are not garbage
+const LV_WHERE = { queued: ["queued to", "queued to {n} connections"], writing: ["being written to", "being written to {n} connections"],
+  reading: ["being read from", "being read from {n} connections"], rbuf: ["the receive buffer of", "receive buffers of {n} connections"],
+  sbuf: ["the send buffer of", "send buffers of {n} connections"], task: ["in requests being processed"], future: ["kept by client calls (their futures)"],
+  garbage: ["in messages that are garbage"], none: ["in messages that nothing this check knows holds"] };
+function lvWhere(lv, g) {
+  return (g.where || []).filter(w => w[0] !== "stored").map(w => {
+    const t = LV_WHERE[w[0]] || [w[0]], n = w[2], c = n === 1 && w[3].length ? lv.conns[w[3][0]] : null;
+    return fmtInt(w[1]) + " " + (n > 1 && t[1] ? t[1].replace("{n}", fmtInt(n)) : c ? t[0] + " " + (c.remote || "a connection") : t[0] + (n === 1 ? " a connection" : ""));
+  }).join(", ");
+}
+function lvMaps(g) {
+  return (g.maps || []).map(m => (m[1] ? m[0] + " " + m[1] : "several data structures") +
+    (m[2] && m[3] ? " (" + fmtInt(m[2]) + " stored, " + fmtInt(m[3]) + " copies elsewhere)" : m[3] ? " (" + fmtInt(m[3]) + " copies of a value it stores)" : m[2] > 1 ? " (" + fmtInt(m[2]) + ")" : "")).join(", ");
+}
+const lvSecs = ms => Math.abs(ms) < 10000 ? (ms / 1000).toFixed(1) + " s" : dur(ms / 1000);
+// when the requests behind a large value were made (the operations and calls still in the dump)
+function lvTimes(t) {
+  if (!t || !t.n) return "";
+  const when = t.first != null ? (t.n > 1 ? " (" + lvSecs(t.first) + " to " + lvSecs(t.last) + " before the dump)" : " (" + lvSecs(t.first) + " before the dump)") : "";
+  return "asked for " + fmtInt(t.n) + " time" + (t.n === 1 ? "" : "s") + (t.n > 1 ? " within " + lvSecs(t.span) : "") + when +
+    (t.n > 2 && t.peak > 1 ? ", up to " + fmtInt(t.peak) + " in one second" : "");
+}
+const lvOps = g => (g.ops || []).map(o => o[0] + " on " + (o[1] || "?") + (o[2] ? ", key " + trimText(o[2], 60) : "")).join(", ");
+// which clients asked for a large value (the requests matched with its responses), or why it is not known
+const lvClient = c => c[0] || c[1] || (c[3] ? "uuid " + c[3].slice(0, 8) : "a client not known");
+const lvMode = c => c && (c[4] === "unisocket" || c[4] === "multi-member") ? c[4] : "";   // why its requests may be forwarded
+function lvAsked(g) {
+  const a = g.asked;
+  if (!a) return "";
+  if (!a.n) return a.gone ? "who asked: no longer in the dump (their requests were collected before these copies)" :
+    "who asked: not known for sure" + (a.amb ? " (" + fmtInt(a.amb) + " of the responses match requests of several clients)" : "");
+  const c0 = a.clients[0], x0 = [c0[0] ? c0[1] : "", lvMode(c0) ? "a " + lvMode(c0) + " client" : ""].filter(x => x);
+  if (a.nclients === 1) return "by 1 client: " + lvClient(c0) + (x0.length ? " (" + x0.join(", ") + ")" : "");
+  const nm = lvSameName(a), lab = lvClientIn(a);
+  return "by " + fmtInt(a.nclients) + " clients" + (nm && a.clients.length === a.nclients ? ", all named " + nm : "") + ": " +
+    a.clients.slice(0, 3).map(c => lab(c) + " (" + fmtInt(c[2]) + (lvMode(c) ? ", " + lvMode(c) : "") + ")").join(", ") +
+    (a.nclients > 3 ? " and " + fmtInt(a.nclients - 3) + " more" : "");
+}
+// clients that share a name (every client JVM names its first client hz.client_1 unless told otherwise) told apart by address
+const lvSameName = a => a.clients.length > 1 && a.clients[0][0] && a.clients.every(c => c[0] === a.clients[0][0]) ? a.clients[0][0] : null;
+function lvClientIn(a) {
+  const same = lvSameName(a), n = {};
+  a.clients.forEach(c => { if (c[0]) n[c[0]] = (n[c[0]] || 0) + 1; });
+  return c => same ? c[1] || lvClient(c) : c[0] && n[c[0]] > 1 && c[1] ? c[0] + " " + c[1] : lvClient(c);
+}
+// requests this member forwarded to the member that owns the key: its answers carry the value (a copy each)
+const lvFwdTo = to => { const a = (to || []).map(x => x[0]).filter(x => x); return a.length ? a.slice(0, 2).join(", ") + (a.length > 2 ? " and " + fmtInt(a.length - 2) + " more" : "") : ""; };
+const lvFwd = g => g.asked && g.asked.fwd ? "Forwarded requests: to the key's owner" + (lvFwdTo(g.asked.fwd.to) ? ", " + lvFwdTo(g.asked.fwd.to) : "") : "";
+function lvFwdWhy(g) {
+  const f = g.asked && g.asked.fwd;
+  if (!f) return "";
+  const uni = (g.asked.clients || []).filter(c => lvMode(c) === "unisocket").map(lvClient);
+  return "Forwarded requests: this member does not own the key. For each request it asked the member that owns it (" + (lvFwdTo(f.to) || "another member") +
+    ") and copied the answer into the response to the client, so each request leaves two copies here: the answer (a member Packet, listed as NormalResponse; " +
+    fmtInt(f.n) + " in the dump) and the response. A unisocket client sends every request to the member it is connected to; a smart client sends it to the key's owner, " +
+    "unless it does not know the partition table yet or the partition is moving." + (uni.length ? " Unisocket here: " + uni.join(", ") + "." : "");
+}
+const lvAskedWhat = g => g.asked && g.asked.call && (g.asked.n || g.asked.map) ? g.asked.call + (g.asked.map ? " on " + g.asked.map : "") +
+  (g.asked.key ? ", key " + trimText(g.asked.key, 60) : "") : "";
+function lvAskedFull(g) {
+  const a = g.asked;
+  if (!a) return "";
+  const out = [];
+  if (lvAskedWhat(g)) out.push("the requests: " + lvAskedWhat(g));
+  if (a.n) {
+    const nm = lvSameName(a);
+    out.push("asked for by " + (a.nclients === 1 ? "1 client" : fmtInt(a.nclients) + " clients") + (nm ? ", all named " + nm + (/^hz\.client_\d+$/.test(nm) ?
+      " (the name Hazelcast gives a JVM's first client when none is set: ClientConfig.setInstanceName, or instance-name in hazelcast-client.yaml, tells them apart)" : "") : "") + ":");
+    a.clients.forEach(c => out.push("  " + fmtInt(c[2]) + " × " + [c[0], c[1], c[3] ? "uuid " + c[3] : "", c[4] ? c[4] + " client" : ""].filter(x => x).join(" · ")));
+    if (a.nclients > a.clients.length) out.push("  ... and " + fmtInt(a.nclients - a.clients.length) + " more");
+  }
+  out.push(fmtInt(a.of) + " response" + (a.of === 1 ? "" : "s") + " hold" + (a.of === 1 ? "s" : "") + " a copy" + (a.sure ? "; " + fmtInt(a.sure) + " request" + (a.sure === 1 ? "" : "s") +
+    " known for certain (an operation whose result is the value, or a call it came back to from the member that owns it)" : "") +
+    (a.amb ? "; " + fmtInt(a.amb) + " could be the requests of several clients (each client numbers its own: correlation ids repeat across clients)" : "") +
+    (a.gone ? "; none of their requests is in the dump any more (collected before these copies): who asked and when cannot be told from it" :
+      !a.n ? "; the requests still in the dump with their correlation ids do not tell which client's they were" : ""));
+  return out.join("\n");
+}
+// the longer notes on who asked: forwarded requests, the leads when it is not known (prose, outside the pre)
+const lvAskedNotes = g => !g.asked ? [] : [lvFwdWhy(g), g.asked.n ? "" : "Leads: the Connections table shows what this member sent each connection since it opened " +
+  "(Sent · received) and its last write; a heap dump taken while it happens shows the responses queued or being written to the clients that asked."].filter(x => x);
+const lvReqs = g => (g.reqs || []).map(r => fmtInt(r[2]) + " " + r[0].replace(/ request$/, "") + (r[1] ? " on " + r[1] : "")).join(", ");
 function lvHeld(g) {
   const h = g.held, out = [];
   if (h.frame) out.push(fmtInt(h.frame) + " in client message frames" + (g.msgs.length ? " (" + g.msgs.map(m => lvPlural(m[1], m[0])).join(", ") + ")" : ""));
   if (h.packet) out.push(fmtInt(h.packet) + " in member Packets");
-  if (h.hdata) out.push(fmtInt(h.hdata) + " in a HeapData (a serialized key or value: a stored entry, an operation's...)");
+  if (h.buffer) out.push(fmtInt(h.buffer) + " the array of a connection's buffer");
+  if (h.hdata) out.push(fmtInt(h.hdata) + " in a HeapData (a serialized key or value)");
   if (h.other) out.push(fmtInt(h.other) + " held by something else");
+  if (g.reqs) out.push("the requests they answer: " + lvReqs(g));
   return out.join(" · ");
 }
+const shq = s => /^[\w.\/:@%+=,-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'";
+function copyButton(parent, text, label) {
+  const b = el("button", "btn btn-s", parent, label || "Copy");
+  b.type = "button";
+  const done = () => { b.textContent = "Copied"; setTimeout(() => { b.textContent = label || "Copy"; }, 1500); };
+  const fallback = () => {
+    const ta = el("textarea", null, document.body);
+    ta.value = text;
+    ta.select();
+    try { document.execCommand("copy"); done(); } catch (e) { b.textContent = "Select and copy it"; }
+    ta.remove();
+  };
+  b.addEventListener("click", ev => {
+    ev.stopPropagation();
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
+  });
+  return b;
+}
+function lvSave(bytes, name, type) {
+  const url = URL.createObjectURL(new Blob([bytes], { type: type || "application/octet-stream" })), a = el("a", null, document.body);
+  a.href = url;
+  a.download = name;
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+// what a serialized Hazelcast value holds (partition hash, serializer type id, then the payload; big-endian): the value inside
+function lvInner(b, base) {
+  if (b.length < 12) return null;
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength), t = v.getInt32(4), n = v.getInt32(8);
+  if ((t === -11 || t === -130 || t === -12) && n >= 0 && 12 + n <= b.length) {
+    const ext = t === -11 ? ".txt" : t === -130 ? ".json" : ".data.bin";
+    return { bytes: b.subarray(12, 12 + n), name: base + ext, type: t === -12 ? "application/octet-stream" : t === -130 ? "application/json" : "text/plain;charset=utf-8",
+      what: (t === -11 ? "a String" : t === -130 ? "JSON (HazelcastJsonValue)" : "a byte[]") + " of " + fmtBytes(n) };
+  }
+  if (t === -100) {
+    const gz = b[8] === 0x1f && b[9] === 0x8b;
+    return { bytes: b.subarray(8), name: base + (gz ? ".ser.gz" : ".ser"), type: "application/octet-stream", what: "a Java serialized object" + (gz ? " (gzip)" : "") };
+  }
+  return null;
+}
+// a large value's bytes, read from the heap dump the person picks: only those bytes (File.slice), checked against the
+// record that holds them (tag, id, length, type), on this computer
+async function lvRead(f, g, st, out) {
+  const get = g.get, ids = get.ids || 8, head = 1 + ids + 9, want = get.id.replace(/^0x/, "").toLowerCase();
+  clear(out);
+  st.textContent = "reading…";
+  try {
+    const magic = new Uint8Array(await f.slice(0, 2).arrayBuffer());
+    if (magic[0] === 0x1f && magic[1] === 0x8b) { st.textContent = "This is the dump compressed (.gz): unpack it first (gunzip), or run the command, which reads it as it is."; return; }
+    if (get.at < head || get.at + g.len > f.size) { st.textContent = "This file is too small to hold that value: choose the same heap dump."; return; }
+    const h = new DataView(await f.slice(get.at - head, get.at).arrayBuffer());
+    let id = "";
+    for (let i = 1; i <= ids; i++) id += h.getUint8(i).toString(16).padStart(2, "0");
+    if (h.getUint8(0) !== 0x23 || (id.replace(/^0+/, "") || "0") !== want || h.getUint32(1 + ids + 4) !== g.len || h.getUint8(1 + ids + 8) !== 8) {
+      st.textContent = "This file does not hold that byte[] where the report found it: choose the same heap dump (unpacked)."; return;
+    }
+    const bytes = new Uint8Array(await f.slice(get.at, get.at + g.len).arrayBuffer()), base = "value-" + get.id;
+    lvSave(bytes, base + ".bin");
+    const inner = lvInner(bytes, base);
+    st.textContent = "saved " + base + ".bin, " + fmtBytes(bytes.length) + " (the bytes as the heap holds them)" + (inner ? "; in it: " + inner.what : "");
+    if (inner) {
+      const b = el("button", "btn btn-s", out, "Save " + inner.name);
+      b.type = "button";
+      b.addEventListener("click", ev => { ev.stopPropagation(); lvSave(inner.bytes, inner.name, inner.type); });
+    }
+  } catch (e) { st.textContent = "could not read it: " + e; }
+}
+function lvGetPanel(td, d, g) {
+  const get = g.get, box = el("div", "lvget", td);
+  el("h4", "subhead", box, "The value itself");
+  el("p", "hint", box, "Not in this report, which would get too big: it is read from the heap dump when you ask. Choose the dump file and this page reads the " +
+    fmtBytes(g.len) + " of this byte[] (" + get.id + ", at byte " + fmtInt(get.at) + " of the dump) straight from it, on this computer: nothing is uploaded. " +
+    "Or run the command where the dump is (it reads a .gz dump too).");
+  const row = el("div", "lvget-row", box), pick = el("button", "btn btn-s", row, "Choose the heap dump…"), inp = el("input", null, row);
+  const st = el("span", "hint", row), out = el("span", null, row);
+  pick.type = "button";
+  inp.type = "file";
+  inp.style.display = "none";
+  pick.addEventListener("click", ev => { ev.stopPropagation(); inp.click(); });
+  inp.addEventListener("click", ev => ev.stopPropagation());
+  inp.addEventListener("change", () => { const f = inp.files && inp.files[0]; if (f) lvRead(f, g, st, out); inp.value = ""; });
+  const path = String(META.input || ".").replace(/[\\/]+$/, "") + "/" + d.f, cmd = "python3 hz_diag_parser.py --value " + get.id + "@" + get.at + " " + shq(path);
+  const cl = el("div", "lvget-row", box);
+  el("code", "lvget-cmd", cl, cmd);
+  copyButton(cl, cmd, "Copy the command");
+  el("p", "hint", box, "The command writes value-" + get.id + ".bin (the bytes as the heap holds them: a serialized value starts with its partition hash and " +
+    "its serializer's type id) and, for a String, JSON, byte[] or Java serialized object, what is in it, into the current folder (or the folder given after the dump).");
+  const x = g.data, t = x && x.text != null ? x.text : g.text;
+  if (t) {
+    el("p", "hint", box, "It starts with (" + (x && x.chars != null ? "the first " + fmtInt(Math.min(1000, x.chars)) + " of its " + lvTextLen(x) : "its first bytes") +
+      "; the page or the command above gives all of it):");
+    el("pre", "sample wrappre", box, t);
+  }
+}
+function lvConnSummary(lv) {
+  const cx = lv.cx;
+  if (!cx || !cx.n) return "";
+  const sz = cx.sizes.map(s => fmtBytes(s[0]) + " × " + fmtInt(s[1] + s[2])).join(", ");
+  return fmtInt(cx.n) + " connection" + (cx.n === 1 ? "" : "s") + (cx.types.length ? " (" + cx.types.map(t => fmtInt(t[1]) + " " + t[0] +
+    (t[1] === 1 || /^to | to | is |known$/.test(t[0]) ? "" : "s")).join(", ") + ")" : "") +
+    ". On the heap: " + fmtInt(cx.in[1]) + " receive buffer" + (cx.in[1] === 1 ? "" : "s") + " (" + fmtBytes(cx.in[2]) + ") and " + fmtInt(cx.out[1]) + " send buffer" +
+    (cx.out[1] === 1 ? "" : "s") + " (" + fmtBytes(cx.out[2]) + ")" + (sz ? ", " + sz : "") + (cx.direct[0] ? "; " + fmtInt(cx.direct[0]) + " direct buffers off the heap (" + fmtBytes(cx.direct[1]) + ")" : "") +
+    ". Messages: " + [["being read", cx.rd], ["being written", cx.wr], ["queued", cx.q]].map(x => fmtInt(x[1][0]) + " " + x[0] + (x[1][0] ? " (" + fmtBytes(x[1][1]) + ")" : "")).join(", ") + "." +
+    (cx.own ? " What their pipelines keep alive on their own (exact): " + fmtBytes(cx.own[0]) + " on the receiving side, " + fmtBytes(cx.own[1]) + " on the sending side" +
+      (cx.dead ? "; " + fmtInt(cx.dead) + " connection" + (cx.dead === 1 ? "'s pipelines are" : "s' pipelines are") + " garbage (closed)" : "") + "." : "") +
+    (cx.sent ? " Since they opened, " + fmtBytes(cx.sent[0]) + " were sent and " + fmtBytes(cx.sent[1]) + " received" +
+      (cx.top && cx.top.length ? "; sent the most: " + cx.top.slice(0, 3).map(i => lvConnName(lv.conns[i]) + " " + fmtBytes(lv.conns[i].ctr[1]) +
+        (lv.conns[i].ctr[5] != null ? " (last write " + lvSecs(lv.conns[i].ctr[5]) + " before the dump)" : "")).join(", ") : "") + "." : "");
+}
+const lvConnName = q => (q.client && q.client.name ? q.client.name + " " : "") + (q.remote || "a connection");
+// what a connection's pipelines counted since it opened: bytes sent and received
+function lvCtr(q) {
+  const t = q.ctr;
+  if (!t) return ["–", "its pipelines' counters were not read"];
+  const sent = t[1] != null ? fmtBytes(t[1]) : "?", recv = t[0] != null ? fmtBytes(t[0]) : "?";
+  const tip = [t[3] != null ? fmtInt(t[3]) + " frames sent" : "", t[5] != null ? "last write " + lvSecs(t[5]) + " before the dump" : "",
+    t[2] != null ? fmtInt(t[2]) + " frames received" : "", t[4] != null ? "last read " + lvSecs(t[4]) + " before the dump" : "",
+    q.age != null ? "the client connected " + dur(q.age / 1000) + " before the dump" + (t[1] != null && q.age > 0 ? " (" + fmtBytes(t[1] * 1000 / q.age) + "/s sent on average)" : "") : ""];
+  return [sent + " · " + recv, "since the connection opened (bytesWritten, bytesRead of its pipelines): " + tip.filter(x => x).join(" · ")];
+}
 function lvHeapCard(host, d, rerender) {
-  const lv = d.lv, g0 = lv.groups[0], q0 = lv.queues[0], thr = lv.thr;
-  const pct = v => { const x = d.bytes ? 100 * v / d.bytes : null; return x == null ? "" : (x >= 1 ? Math.round(x) : x.toFixed(1)) + "%"; };
-  const qname = k => k >= 0 && lv.queues[k] ? lv.queues[k].remote || "a connection" : k === -1 ? "another connection" : "no outbound queue";
+  const lv = d.lv, thr = lv.thr, cx = lv.cx || null, conns = lv.conns || [];
+  const g0 = lv.groups[0];
+  // shares of the live heap when the exact pass knows it (garbage left out, as Eclipse MAT does), else of the dump
+  const base = lv.live || d.bytes, ofh = lv.live ? " of the live heap" : " of the heap";
+  const pct0 = (v, b) => { const x = b ? 100 * v / b : null; return x == null ? "" : (x >= 1 ? Math.round(x) : x.toFixed(1)) + "%"; };
+  const pct = v => pct0(v, base), pctd = v => pct0(v, d.bytes);
   const c = el("section", "card" + (lv.alert ? " alert" : ""), host), cp = el("div", "cap", c);
-  el("h3", null, cp, "Large values");
-  el("span", "note", cp, fmtInt(lv.arrays) + " byte[] of " + fmtBytes(lv.min) + " or more (" + fmtBytes(lv.abytes) + ") · " + fmtInt(lv.queued[0]) + " message" +
-    (lv.queued[0] === 1 ? "" : "s") + " in " + fmtInt(lv.nqueues) + " outbound queue" + (lv.nqueues === 1 ? "" : "s") + " · click a row for its objects");
-  const al = lv.alert ? lvText(d, true) : "";
+  c.id = "heap-lv";
+  const toSend = conns.reduce((a, r) => a + r.n + r.wr[0], 0);
+  el("h3", null, cp, "Large values and connections");
+  el("span", "note", cp, fmtInt(lv.arrays) + " byte[] of " + fmtBytes(lv.min) + " or more (" + fmtBytes(lv.abytes) + ")" + (lv.adead ? ", " + fmtInt(lv.adead) + " of them garbage" : "") +
+    (cx ? " · " + fmtInt(cx.n) + " connection" + (cx.n === 1 ? "" : "s") : "") + " · " + fmtInt(cx ? cx.q[0] + cx.wr[0] : toSend) + " message" + (toSend === 1 ? "" : "s") +
+    " to send · click a value for its objects and the value itself");
+  const al = lv.alert || "";
   el("p", "lead", c, (al ? al.charAt(0).toUpperCase() + al.slice(1) + ". " : "") +
-    "What this JVM has to send to a connection waits in that connection's outbound queue until it is written: a client that reads slower than it asks, " +
-    "or many calls for one large value at once, fill the heap with copies of it (each response carries its own copy of the value's bytes). " +
-    (lv.alert ? "" : "Nothing stands out here: no " + fmtInt(thr[0]) + " copies of one large value adding up to " + fmtBytes(thr[1]) + ", no connection with " + fmtBytes(thr[2]) + " queued."));
+    "What this JVM has to send to a connection waits in that connection's outbound queue until it is written; the message being written sits in the connection's encoder. " +
+    "A response to a get holds the bytes of the value stored on this member (no heap of its own) when the map keeps its values serialized (BINARY, the default); " +
+    "a value kept as objects (OBJECT), or a response that comes from another member, is a new copy for each response. " +
+    "Every open connection also keeps its receive and send buffers on the heap: hazelcast.socket.receive.buffer.size and hazelcast.socket.send.buffer.size on a member " +
+    "(128 KB each by default; hazelcast.socket.client.* for the clients' connections), unless hazelcast.socket.buffer.direct is true, which moves them off the heap. " +
+    (lv.live && d.bytes > lv.live ? "Of the " + fmtBytes(d.bytes) + " of objects in the dump, " + fmtBytes(lv.live) + " are reachable from the GC roots (the live heap); the other " +
+      fmtBytes(d.bytes - lv.live) + " are garbage that the next collection frees (a dump taken without a full GC first keeps them; Eclipse MAT leaves them out by default, so its shares are of the live heap, as here). " : "") +
+    (lv.exact ? "Which data structure holds a value, what is garbage and what each connection keeps alive are exact (worked out over every reference in the dump)." :
+      "Which data structure holds a value, what is garbage and what each connection keeps alive come from the exact pass" +
+      (d.noexact ? ", which did not run: " + d.noexact + "." : " (a plain .hprof).")));
   const kp = el("div", "kpis", c);
-  const kc = kpi(kp, "Copies of one value", g0 ? fmtInt(g0.same) : "0", g0 ? fmtBytes(g0.len) + " each · " + fmtBytes(g0.same * g0.len) + " (" + pct(g0.same * g0.len) + " of the heap)" +
-    (g0.data ? " · " + lvData(g0.data) : "") : "no byte[] of " + fmtBytes(lv.min) + " or more");
+  const live0 = lvLive(g0);
+  const kc = kpi(kp, "Copies of one value", g0 ? fmtInt(g0.same) : "0", !g0 ? "no byte[] of " + fmtBytes(lv.min) + " or more" :
+    fmtBytes(g0.len) + " each · " + (g0.dsame && !live0 ? "all garbage now: " + fmtBytes(g0.same * g0.len) + " that the next collection frees" :
+      fmtBytes(live0 * g0.len) + " (" + pct(live0 * g0.len) + ofh + ")" + (g0.dsame ? " · and " + fmtInt(g0.dsame) + " garbage" : "")) +
+    (g0.times ? " · " + lvTimes(g0.times) : "") + (lvAsked(g0) ? " · " + lvAsked(g0) : "") + (lvFwd(g0) ? " · " + lvFwd(g0) : "") +
+    (g0.maps ? " · " + lvMaps(g0) : "") + (g0.data ? " · " + lvData(g0.data) : ""));
   if (g0 && g0.same >= thr[0] && g0.same * g0.len >= thr[1]) { kc.classList.add("alert"); kc.querySelector(".kpi-value").classList.add("bad"); }
-  const kq = kpi(kp, "Queued to one connection", q0 ? fmtBytes(q0.bytes) : "0", q0 ? fmtInt(q0.n) + " message" + (q0.n === 1 ? "" : "s") + " to " + (q0.remote || "a connection") +
-    (q0.type ? " · " + q0.type[0] + (q0.client && q0.client.name ? " " + q0.client.name : "") : "") : "nothing queued to any connection");
-  if (q0 && q0.bytes >= thr[2]) { kq.classList.add("alert"); kq.querySelector(".kpi-value").classList.add("bad"); }
-  kpi(kp, "Large byte[]", fmtInt(lv.arrays), fmtBytes(lv.abytes) + " (" + pct(lv.abytes) + " of the heap) · " + fmtInt(lv.groups.length) + " size" + (lv.groups.length === 1 ? "" : "s") + " listed");
+  if (cx && cx.n) {
+    const bufs = cx.in[2] + cx.out[2];
+    const kb = kpi(kp, "Connections' buffers", fmtBytes(bufs), fmtInt(cx.n) + " connection" + (cx.n === 1 ? "" : "s") + " · " + fmtInt(cx.in[1]) + " receive and " + fmtInt(cx.out[1]) +
+      " send buffers on the heap · " + pct(bufs) + ofh);
+    if (base && bufs >= thr[4] && bufs >= thr[3] * base) { kb.classList.add("alert"); kb.querySelector(".kpi-value").classList.add("bad"); }
+  }
+  const q0 = conns.slice().sort((a, b) => b.bytes + b.wr[1] - a.bytes - a.wr[1])[0];
+  const kq = kpi(kp, "To send to one connection", q0 && q0.bytes + q0.wr[1] ? fmtBytes(q0.bytes + q0.wr[1]) : "0", q0 && q0.n + q0.wr[0] ? fmtInt(q0.n + q0.wr[0]) + " message" +
+    (q0.n + q0.wr[0] === 1 ? "" : "s") + " to " + (q0.remote || "a connection") + (q0.type ? " · " + q0.type[0] + (q0.client && q0.client.name ? " " + q0.client.name : "") : "") +
+    (q0.own ? " · its pipelines keep " + fmtBytes((q0.own[0] || 0) + (q0.own[1] || 0)) + " alive on their own" : "") : "nothing queued or being written to any connection");
+  if (q0 && q0.bytes + q0.wr[1] >= thr[2]) { kq.classList.add("alert"); kq.querySelector(".kpi-value").classList.add("bad"); }
+  kpi(kp, "Large byte[]", fmtInt(lv.arrays), fmtBytes(lv.abytes) + " (" + pctd(lv.abytes) + " of the dump)" + (lv.adead ? " · " + fmtInt(lv.adead) + " garbage" : "") + " · " +
+    fmtInt(lv.groups.length) + " size" + (lv.groups.length === 1 ? "" : "s") + " listed");
   const table = (title, noteText, H, rows, cells, isSel, pick, detail) => {
     if (!rows.length) return;
     el("h4", "subhead", c, title).title = noteText || "";
@@ -21361,41 +23219,80 @@ function lvHeapCard(host, d, rerender) {
       tr.tabIndex = 0;
       const go = () => { pick(ri); rerender(); };
       tr.addEventListener("click", go);
-      tr.addEventListener("keydown", ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); go(); } });
-      if (isSel(ri)) { const tr2 = el("tr", null, tb), td2 = el("td", null, tr2); td2.colSpan = H.length; detail(td2, r); }
+      tr.addEventListener("keydown", ev => { if (ev.target === tr && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); go(); } });
+      if (isSel(ri)) {
+        const tr2 = el("tr", null, tb), td2 = el("td", null, tr2);
+        td2.colSpan = H.length;
+        td2.addEventListener("click", ev => ev.stopPropagation());
+        detail(td2, r);
+      }
     });
   };
   table("Values of the same size", "byte[] of " + fmtBytes(lv.min) + " and more, grouped by length; copies are compared at their start, middle and end (or by a checksum of all their bytes in a .gz dump)",
-    [["Size", 1], ["Copies", 1], ["Same content", 1], ["Total", 1], ["Of the heap", 1], ["What it is"], ["Held by"], ["Queued to"]], lv.groups,
-    g => [[fmtBytes(g.len), fmtInt(g.len) + " bytes"], [fmtInt(g.n)], [g.n === 1 ? "–" : g.same === g.n ? "all" : fmtInt(g.same) + " of " + fmtInt(g.n),
-      g.cmp === "checksum" ? "a checksum of all their bytes" : "compared at their start, middle and end (4 KB each)", g.same >= thr[0] && g.same * g.len >= thr[1] ? "lvl-E" : null],
-      [fmtBytes(g.bytes)], [pct(g.bytes)], [[lvData(g.data), g.names && g.names.length && !(g.data && g.data.cls === g.names[0]) ? "names in it: " + g.names.join(", ") : "", g.text && !g.data ? "\u201c" + trimText(g.text, 90) + "\u201d" : ""].filter(x => x).join(" · ") || "–"],
-      [lvHeld(g)], [g.queues.map(x => fmtInt(x[1]) + " to " + qname(x[0])).join(", ") || "–"]],
+    [["Size", 1], ["Copies", 1], ["Same content", 1], ["Total", 1], ["Of the dump", 1], ["What it is"], ["Stored in"], ["Where"], ["Asked for"]], lv.groups,
+    g => [[fmtBytes(g.len), fmtInt(g.len) + " bytes"], [fmtInt(g.n) + (g.dead ? " (" + fmtInt(g.dead) + " garbage)" : ""), g.dead ? fmtInt(g.dead) + " of them unreachable from the GC roots: the next collection frees them" : ""],
+      [g.n === 1 ? "–" : g.same === g.n ? "all" : fmtInt(g.same) + " of " + fmtInt(g.n),
+        g.cmp === "checksum" ? "a checksum of all their bytes" : "compared at their start, middle and end (4 KB each)", g.same >= thr[0] && g.same * g.len >= thr[1] ? "lvl-E" : null],
+      [fmtBytes(g.bytes)], [pctd(g.bytes), "of all the objects in the dump, garbage included"], [[lvData(g.data), g.names && g.names.length && !(g.data && g.data.cls === g.names[0]) ? "names in it: " + g.names.join(", ") : "", g.text && !g.data ? "“" + trimText(g.text, 90) + "”" : ""].filter(x => x).join(" · ") || "–",
+        lvDataTip(g)],
+      [lvMaps(g) || (g.carries ? "Forwarded requests: " + fmtInt(g.carries[1]) + " answer" + (g.carries[1] === 1 ? "" : "s") + " from the key's owner" +
+        (lvFwdTo(g.carries[2]) ? ", " + lvFwdTo(g.carries[2]) : "") + ", bringing the " + fmtBytes(g.carries[0]) + " value a client asked this member for" :
+        g.reqs ? "responses to " + lvReqs(g) : g.ops ? "results of " + lvOps(g) : "–"), g.maps ? "the data structure whose storage holds these bytes (or the same bytes: a copy of a value it stores)" :
+        g.carries ? "the requests were forwarded: this member asked the member that owns the key, and copies the value from its answer into the response to the client" :
+        (lv.exact ? "no data structure on this member holds these bytes" : "which data structure holds them: the exact pass tells (a plain .hprof)") +
+        (g.reqs ? "; the requests these responses answer name it" : "")],
+      [lvWhere(lv, g) || "–", lvHeld(g)],
+      [[lvFwd(g), lvAskedWhat(g), lvTimes(g.times), lvAsked(g)].filter(x => x).join(" · ") || "–",
+        g.asked ? [lvAskedFull(g)].concat(lvAskedNotes(g)).join("\n") : g.times ? "when the operations and calls still in the dump were made" : "",
+        g.asked && g.asked.n && g.times && g.times.n > 2 && g.times.peak >= thr[0] && g.times.peak * g.len >= thr[1] ? "lvl-E" : null]],
     ri => state.lvG === ri, ri => { state.lvG = state.lvG === ri ? null : ri; },
-    (td, g) => el("pre", "sample", td, "byte[] of " + fmtInt(g.len) + " bytes: " + g.ids.join(", ") + (g.n > g.ids.length ? ", ..." : "") +
-      "\n\nIn Eclipse MAT (OQL):\nSELECT b.@objectAddress, b.@length FROM byte[] b WHERE b.@length = " + g.len +
-      "\nSELECT * FROM OBJECTS " + g.ids[0] + "    (then Path To GC Roots: what holds it)"));
-  table("Outbound queues", "what this JVM has not written to each connection yet (NioOutboundPipeline: writeQueue and priorityWriteQueue), the biggest first",
-    [["Connection"], ["Type"], ["Client"], ["Messages", 1], ["Bytes", 1], ["What is queued"], ["Correlation ids"], ["Requests in the heap", 1], ["In the diagnostics"]], lv.queues,
-    q => [[q.remote || "?", q.local ? "from " + q.local : ""], [q.type ? q.type[0] : "–", q.type ? "connectionType " + q.type[1] : ""],
-      [q.client ? (q.client.name || "?") + (q.client.ver ? " " + q.client.ver : "") : "–", q.client && q.client.uuid ? "uuid " + q.client.uuid : ""],
-      [(q.walked ? "" : "≥ ") + fmtInt(q.n) + (q.pri ? " (" + fmtInt(q.pri) + " priority)" : ""), q.walked ? "" : "at least: not all of its queue could be read (too many objects to keep, or the part of the dump read)"],
-      [fmtBytes(q.bytes) + (q.unknown ? "+" : ""), q.unknown ? fmtInt(q.unknown) + " small frame(s) of unknown size not counted" : "", q.bytes >= thr[2] ? "lvl-E" : null],
-      [q.types.map(t => lvPlural(t[1], t[0]) + (t[2] ? " (" + fmtBytes(t[2]) + ")" : "")).join(", ")],
-      [q.corr ? fmtInt(q.corr[0]) + (q.corr[1] !== q.corr[0] ? " – " + fmtInt(q.corr[1]) : "") : "–"],
-      [q.tasks.length ? fmtInt(q.ntasks || q.tasks.length) : "–", "message tasks of this connection still in the heap (requests being processed, or done but not yet collected)"],
-      [(() => { const k = wqRow(d, q); return k < 0 ? "–" : "peak " + fmtBytes(WQ.rows[k].max) + " at " + shortTime(WQ.rows[k].tmax); })(),
+    (td, g) => {
+      if (g.get) lvGetPanel(td, d, g);
+      const notes = lvAskedNotes(g);
+      if (notes.length) { const box = el("div", "lvget", td); notes.forEach(t => el("p", "hint", box, t)); }
+      el("pre", "sample wrappre", td, "byte[] of " + fmtInt(g.len) + " bytes: " + g.ids.join(", ") + (g.n > g.ids.length ? ", ..." : "") + (g.held ? "\n" + lvHeld(g) : "") +
+        (g.times ? "\n" + lvTimes(g.times) + " (when the operations and calls still in the dump were made)" : "") + (g.asked ? "\n" + lvAskedFull(g) : "") +
+        (g.ops ? "\nthe requests' operations: " + lvOps(g) : "") +
+        "\n\nIn Eclipse MAT (OQL):\nSELECT b.@objectAddress, b.@length FROM byte[] b WHERE b.@length = " + g.len +
+        "\nSELECT * FROM OBJECTS " + (g.get ? g.get.id : g.ids[0]) + "    (then Path To GC Roots: what holds it)");
+    });
+  if (cx && cx.n) el("p", "hint", c, lvConnSummary(lv));
+  // the connections with something in them (and the selected one) first; the ones with only their buffers, a few unless asked
+  const tops = new Set((cx && cx.top) || []), busy = (q, i) => q.n || q.wr[0] || q.rd[0] || tops.has(i), all = conns.map((q, i) => [q, i]);
+  const vis = state.lvAll ? all : all.filter(x => busy(x[0], x[1]) || x[1] === state.lvQ).concat(all.filter(x => !busy(x[0], x[1]) && x[1] !== state.lvQ).slice(0, 5));
+  vis.sort((a, b) => a[1] - b[1]);
+  table("Connections", "each connection's pipelines: the receive and send buffers, the message being read and the one being written, the outbound queue; the most heap first",
+    [["Connection"], ["Type"], ["Client"], ["Buffers", 1], ["Being read", 1], ["Being written", 1], ["Queued", 1], ["Keeps alive", 1], ["Sent · received", 1], ["In the diagnostics"]], vis.map(x => x[0]),
+    q => [[(q.remote || "?") + (q.client && q.client.self && q.local ? " · from " + q.local : ""), q.local ? "from " + q.local : ""], [q.type ? q.type[0] : "–", q.type ? "connectionType " + q.type[1] : ""],
+      [q.client ? (q.client.name || "?") + (q.client.ver ? " " + q.client.ver : "") + (q.client.mode ? " · " + q.client.mode : "") : "–",
+        [q.client && q.client.uuid ? "uuid " + q.client.uuid : "", q.client && q.client.mode ? "routing mode: " + q.client.mode + (q.client.mode === "unisocket" ?
+          " (it sends every request to this member, which forwards the ones for keys it does not own)" : "") : ""].filter(x => x).join(" · ")],
+      [fmtBytes(q.rb[1] + q.sb[1]) + (q.db[0] ? " + " + fmtBytes(q.db[1]) + " direct" : ""), fmtInt(q.rb[0]) + " receive buffer(s): " + fmtBytes(q.rb[1]) + " · " + fmtInt(q.sb[0]) + " send buffer(s): " + fmtBytes(q.sb[1]) +
+        (q.db[0] ? " · " + fmtInt(q.db[0]) + " direct buffer(s), off the heap: " + fmtBytes(q.db[1]) : "")],
+      [q.rd[0] ? fmtInt(q.rd[0]) + " · " + fmtBytes(q.rd[1]) : "–", q.rdt.map(t => lvPlural(t[1], t[0])).join(", ")],
+      [q.wr[0] ? fmtInt(q.wr[0]) + " · " + fmtBytes(q.wr[1]) : "–", q.wrt.map(t => lvPlural(t[1], t[0])).join(", ")],
+      [q.n ? (q.walked ? "" : "≥ ") + fmtInt(q.n) + " · " + fmtBytes(q.bytes) + (q.unknown ? "+" : "") : "–",
+        (q.types.map(t => lvPlural(t[1], t[0]) + (t[2] ? " (" + fmtBytes(t[2]) + ")" : "")).join(", ") + (q.pri ? " · " + fmtInt(q.pri) + " priority" : "") +
+        (q.walked ? "" : " · at least: not all of its queue could be read")).replace(/^ · /, ""), q.bytes + q.wr[1] >= thr[2] ? "lvl-E" : null],
+      [q.own ? (q.dead ? "garbage" : fmtBytes((q.own[0] || 0) + (q.own[1] || 0))) : "–", q.own ? (q.dead ? "its pipelines are unreachable: a closed connection" :
+        "what its pipelines keep alive on their own (exact): receiving " + (q.own[0] != null ? fmtBytes(q.own[0]) : "–") + ", sending " + (q.own[1] != null ? fmtBytes(q.own[1]) : "–")) : "the exact pass tells (a plain .hprof)"],
+      lvCtr(q),
+      [(() => { const k = wqRow(d, q); return k < 0 ? "–" : "peak " + wqPeak(WQ.rows[k]) + " at " + shortTime(WQ.rows[k].tmax); })(),
         WQ ? "tcp.connection.out.writeQueuePendingBytes of this connection in the diagnostics (Network tab)" : "no write queue metrics in the diagnostics"]],
-    ri => state.lvQ === ri, ri => { state.lvQ = state.lvQ === ri ? null : ri; },
+    ri => state.lvQ === vis[ri][1], ri => { state.lvQ = state.lvQ === vis[ri][1] ? null : vis[ri][1]; },
     (td, q) => {
       const k = wqRow(d, q);
       if (k >= 0) {
-        const r = WQ.rows[k], line = el("p", "hint", td, "In the diagnostics: " + fmtBytes(r.max) + " waiting to be written to this connection at " + shortTime(r.tmax) +
-          (r.t1 != null ? ", over " + fmtBytes(WQ.thr[1]) + " from " + shortTime(r.t1) : "") + " (tcp.connection.out.writeQueuePendingBytes). ");
+        const r = WQ.rows[k], line = el("p", "hint", td, "In the diagnostics: " + wqPeak(r) + " waiting to be written to this connection at " + shortTime(r.tmax) +
+          (r.t1 != null ? ", over " + fmtBytes(WQ.thr[1]) + " from " + shortTime(r.t1) : "") + " (tcp.connection.out." + (r.max != null ? "writeQueuePendingBytes" : "writeQueueSize") + "). ");
         const b = el("button", "btn btn-s", line, "Show it on the Network tab");
         b.type = "button";
         b.addEventListener("click", ev => { ev.stopPropagation(); openWq(k); });
       }
+      const said = [["Being written", q.wrt], ["Being read", q.rdt], ["Queued", q.types]].filter(x => x[1].length)
+        .map(x => x[0] + ": " + x[1].map(t => lvPlural(t[1], t[0]) + (t[2] ? " (" + fmtBytes(t[2]) + ")" : "")).join(", "));
+      if (q.corr) said.push("correlation ids queued: " + fmtInt(q.corr[0]) + (q.corr[1] !== q.corr[0] ? " to " + fmtInt(q.corr[1]) : ""));
+      if (said.length) el("p", "hint", td, said.join(" · "));
       if (q.tasks.length) {
         const t = el("table", null, el("div", "table-wrap", td)), hr = el("tr", null, el("thead", null, t));
         ["Task", "Call", "Name", "Key", "Partition", "Correlation id", "Its response"].forEach(h => el("th", null, hr, h));
@@ -21403,17 +23300,65 @@ function lvHeapCard(host, d, rerender) {
         for (const r of q.tasks) {
           const tr = el("tr", null, tb);
           [r.cls, r.op || "–", r.name || "–", r.key || "–", r.pt != null ? String(r.pt) : "–", r.corr != null ? String(r.corr) : "–",
-            r.queued ? "queued, in this queue" : r.corr != null ? "not in the queue (being processed, or written)" : "–"].forEach(x => el("td", "wrapcell", tr, x));
+            r.queued === "writing" ? "being written to this connection" : r.queued ? "queued, in this queue" : r.corr != null ? "not in the queue (being processed, or written)" : "–"].forEach(x => el("td", "wrapcell", tr, x));
         }
       }
-      el("pre", "sample", td, ["pipeline " + q.pipe, q.conn ? "connection " + q.conn : "", q.client ? "client endpoint " + q.client.ep : ""].filter(x => x).join(", ") +
-        "\n\nIn Eclipse MAT (OQL):\nSELECT * FROM OBJECTS " + q.pipe + "    (its writeQueue: the messages)" + (q.conn ? "\nSELECT * FROM OBJECTS " + q.conn : "") +
+      el("pre", "sample", td, [q.ipipe ? "inbound pipeline " + q.ipipe : "", q.pipe ? "outbound pipeline " + q.pipe : "", q.conn ? "connection " + q.conn : "", q.client && q.client.ep ? "client endpoint " + q.client.ep : ""].filter(x => x).join(", ") +
+        "\n\nIn Eclipse MAT (OQL):\n" + (q.pipe ? "SELECT * FROM OBJECTS " + q.pipe + "    (its writeQueue: the messages; its handlers: the encoder, its buffers)\n" : "") +
+        (q.ipipe ? "SELECT * FROM OBJECTS " + q.ipipe + "    (its receiveBuffer, its handlers: the decoder)\n" : "") +
+        "SELECT * FROM com.hazelcast.internal.networking.nio.NioInboundPipeline    (all of them: Calculate Retained Size)" +
         (q.tasks.length ? "\nSELECT * FROM OBJECTS " + q.tasks[0].id + "    (a request's task: parameters, clientMessage)" : ""));
     });
+  if (vis.length < conns.length || state.lvAll) {
+    const line = el("p", "hint", c, state.lvAll ? "" : fmtInt(conns.length - vis.length) + " more with only their buffers. ");
+    const b = el("button", "btn btn-s", line, state.lvAll ? "Show fewer" : "Show them");
+    b.type = "button";
+    b.addEventListener("click", ev => { ev.stopPropagation(); state.lvAll = !state.lvAll; rerender(); });
+  }
+  if (cx && cx.n > conns.length) el("p", "hint", c, fmtInt(cx.n - conns.length) + " more connection" + (cx.n - conns.length === 1 ? "" : "s") + " not listed (the ones with the least heap).");
   el("p", "hint", c, "A client protocol message is a chain of frames: the first holds the message type and correlation id, the next ones its values (a response's value is the serialized entry). " +
     "Read in " + fmtInt(lv.passes || 1) + " pass" + (lv.passes === 1 ? "" : "es") + " over the dump" + (lv.complete ? "" : " (not complete: " +
     (lv.partial ? "only part of the dump was read" : lv.capped ? "too many objects to keep them all" : "the time limit: some names or headers are missing") + ")") +
-    ". Sizes are shallow; for what keeps what alive, open the dump in Eclipse MAT with the object addresses above.");
+    ". Sizes are shallow, but for “keeps alive”; for what keeps what alive, open the dump in Eclipse MAT with the object addresses above.");
+}
+// a heap dump: what each map (and other data structure) keeps alive, exactly
+function dsCard(host, d, rerender) {
+  const m = d.maps, rows = m.rows, c = el("section", "card", host), cap = el("div", "cap", c);
+  c.id = "heap-ds";
+  el("h3", null, cap, "Maps and other data structures: exact");
+  el("span", "note", cap, fmtInt(m.nds) + " data structure" + (m.nds === 1 ? "" : "s") + " on this member · over the whole object graph · " + m.secs + " s");
+  el("p", "lead", c, "What each map, cache, queue... keeps alive on this member: every object that the GC roots reach only through its storage (all its record stores, " +
+    "for the primary and the backup partitions here, and its container: entries, keys, values, records, indexes, its MapStore). A serialized value that something else holds too " +
+    "(a response being sent, a query's result) counts for the data structure that stores it" + (m.multi[1] ? "; one that two of them hold counts for neither (" + fmtBytes(m.multi[1]) + ")" : "") + ". " +
+    "Together: " + fmtBytes(m.total[1]) + ", " + pctOf(m.total[1], d.bytes) + " of the objects in the dump.");
+  const hb = el("div", "hb", c), C = catColor(1);
+  for (const r of rows.slice(0, 10)) {
+    const l = el("div", "hb-l", hb, r.name);
+    l.title = r.kind + " " + r.name;
+    el("small", null, l, r.kind + " · " + fmtInt(r.e) + " entr" + (r.e === 1 ? "y" : "ies") + (r.e ? " · " + fmtBytes(r.b / r.e) + " each" : ""));
+    const t = el("div", "hb-t", hb), a = el("i", null, t), rest = el("i", "rest", t), f = Math.min(1, d.bytes ? r.b / d.bytes : 0);
+    a.style.cssText = "flex:" + f + " 1 0;background:" + C;
+    rest.style.flex = (1 - f) + " 1 0";
+    a.title = r.kind + " " + r.name + " keeps " + fmtBytes(r.b) + " alive, " + pctOf(r.b, d.bytes) + " of the objects in the dump";
+    el("div", "hb-v", hb, fmtBytes(r.b) + " · " + pctOf(r.b, d.bytes));
+  }
+  el("p", "hint", c, "Bars: the share of the objects in the dump (" + fmtBytes(d.bytes) + ").");
+  const wrap = el("div", "table-wrap", c);
+  sortableTable(wrap, [
+    { key: "n", label: "Name", val: r => r.name, cls: "wrapcell" },
+    { key: "k", label: "Kind", val: r => r.kind },
+    { key: "e", label: "Entries", num: true, val: r => r.e, fmt: r => fmtInt(r.e), title: () => "on this member: primary and backup copies" },
+    { key: "b", label: "Keeps alive", num: true, val: r => r.b, fmt: r => fmtBytes(r.b), title: r => fmtInt(r.b) + " bytes in " + fmtInt(r.n) + " objects" },
+    { key: "s", label: "Of the dump", num: true, val: r => r.b, fmt: r => pctOf(r.b, d.bytes) },
+    { key: "p", label: "Per entry", num: true, val: r => r.e ? r.b / r.e : -1, fmt: r => r.e ? fmtBytes(r.b / r.e) : "–" },
+    { key: "v", label: "Values of " + fmtBytes(LV_MIN_BYTES) + "+", num: true, val: r => r.big[1], fmt: r => r.big[0] ? fmtInt(r.big[0]) + " · " + fmtBytes(r.big[1]) : "–",
+      title: r => r.big[0] ? fmtInt(r.big[0]) + " byte[] of " + fmtBytes(LV_MIN_BYTES) + " or more that it holds (Large values card)" : "" },
+    { key: "r", label: "Parts", num: true, val: r => r.parts, fmt: r => fmtInt(r.parts), title: () => "its record stores (one per partition it has entries in, primary or backup) and its container" }
+  ], rows, state.dsSort, rerender, null, "");
+  if (m.nds > rows.length) el("p", "hint", c, fmtInt(m.nds - rows.length) + " more not listed (the smallest).");
+  el("p", "hint", c, "How: each data structure's storage objects are one owner in the exact pass: an object is that data structure's when every path to it from the GC roots goes " +
+    "through them. To check a map in Eclipse MAT: SELECT * FROM INSTANCEOF com.hazelcast.map.impl.recordstore.AbstractRecordStore s WHERE toString(s.name) = \"" +
+    (rows[0] ? rows[0].name.replace(/"/g, "\\\"") : "name") + "\", select all the rows, Calculate Precise Retained Size (MAT counts a value that a response holds too for neither).");
 }
 // a thread dump: the threads parked in a Hazelcast call; the ones already in the same wait in an earlier dump of the same JVM
 function hzwThreadCard(host, d, rerender) {
@@ -21483,8 +23428,8 @@ function buildWriteQueues(sec) {
         fmt: x => (x.r.lastv == null ? "–" : fmtBytes(x.r.lastv)) + " at " + shortTime(x.r.last) + (x.r.gone ? ", then closed" : ""),
         title: x => x.r.gone ? "the connection's metrics end before the member's: it closed" : "" },
       { key: "cmax", label: "Frames", num: true, val: x => x.r.cmax, fmt: x => fmtInt(x.r.cmax), title: () => "the most in its queues at a dump (writeQueueSize)" },
-      { key: "heap", label: "In a heap dump", val: x => { const h = wqHeap(x.r); return h ? DUMPS[h[0]].lv.queues[h[1]].bytes : -1; }, cls: "wrapcell",
-        fmt: x => { const h = wqHeap(x.r); if (!h) return "–"; const d = DUMPS[h[0]], q = d.lv.queues[h[1]];
+      { key: "heap", label: "In a heap dump", val: x => { const h = wqHeap(x.r); return h ? DUMPS[h[0]].lv.conns[h[1]].bytes : -1; }, cls: "wrapcell",
+        fmt: x => { const h = wqHeap(x.r); if (!h) return "–"; const d = DUMPS[h[0]], q = d.lv.conns[h[1]];
           return (q.types.length ? lvPlural(q.types[0][1], q.types[0][0]) : fmtInt(q.n) + " messages") + " (" + fmtBytes(q.bytes) + ") at " + shortTime(d.t); } }
     ], rows, state.wqSort, render, x => { const h = wqHeap(x.r); if (h) openLvQueue(h[0], h[1]); else { state.wqSel = state.wqSel === x.i ? null : x.i; update(); } },
       "No connection had " + fmtBytes(thr[0]) + " waiting in this selection.", x => x.i === state.wqSel);

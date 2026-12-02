@@ -285,8 +285,9 @@ read; `--heap-seconds 0` keeps the time of the dump only.
 **Exact figures, the default.** Instead of estimating what the most numerous classes hold, the parser works out exactly what
 all the instances of each keep alive: every object the GC roots reach only through them, so that it would be freed if
 they were all gone. That is their retained size, as Eclipse MAT has it for a set of objects (Histogram, Calculate
-Precise Retained Size). It goes over every reference in the dump, so it costs a few more readings of the whole file and
-about 2 bytes of memory per object (1.2 GB for 600 million objects). As a guide, a 1.9 GB dump with 30 million objects
+Precise Retained Size). The same pass works out what each map (and other data structure), each connection and each SQL
+cursor keeps alive, and which large values are garbage. It goes over every reference in the dump, so it costs a few more
+readings of the whole file and about 4 bytes of memory per object (2.4 GB for 600 million objects). As a guide, a 1.9 GB dump with 30 million objects
 took 50 s on 2 processes; the time grows with the number of objects and shrinks with `--heap-jobs`. It stops after
 `--heap-exact-minutes` (60 by default) and keeps the estimate then; `--heap-estimate` skips it (quicker on a very
 large dump, and needs no extra memory). The card also says how much of the dump is garbage
@@ -301,45 +302,117 @@ Two more checks look for what most often fills a member's heap or stops its thre
 - **Hazelcast calls never woken:** each thread parked in `AbstractInvocationFuture.get` / `join` / `joinInternal`,
   with the future it waits on. A thread parked on a future that already holds its result was never woken and never
   will be (a lost wake-up); the other ones are listed as waiting for their response.
-- **Large values:** the byte arrays of 64 KB and more, grouped by size and content, and what holds them; each
-  connection's outbound queue; the client and the requests behind it. See below.
+- **Large values and connections:** the byte arrays of 64 KB and more, grouped by size and content, where each copy is
+  (a map, a queue, being written, a client call...) and the value itself on request; each connection's buffers, what it
+  is reading, writing and has queued; the client and the requests behind it. See below.
+- **Maps and other data structures:** what each one keeps alive, exactly. See below.
 
-#### Large values in a heap dump
+#### Large values and connections in a heap dump
 
-A member keeps what it has not written to a connection yet in that connection's outbound queue. A client that reads
-slower than it asks, or many calls for one large entry at once, fill the heap with copies of the entry: each
-`Map.Get` response carries its own copy of the value's bytes. In Eclipse MAT that means the dominator tree, then OQL
-query after OQL query; the report does it in one go:
+A member keeps what it has not written to a connection yet in that connection's outbound queue, and the message it is
+part-way through writing in the connection's encoder. A client that reads slower than it asks, or many calls for one
+large entry at once, fill the heap with responses. Whether that costs heap depends on where the value comes from: a
+`Map.Get` response holds the very bytes of the value stored on this member when the map keeps its values serialized
+(`BINARY`, the default), so a thousand responses to one 5 MB value cost 5 MB; a value kept as objects (`OBJECT`), or a
+response that comes back from another member, is a new copy for each response. And every open connection keeps its
+receive and send buffers on the heap: `hazelcast.socket.receive.buffer.size` and `hazelcast.socket.send.buffer.size`
+(128 KB each by default; `hazelcast.socket.client.*` for the clients' connections), unless `hazelcast.socket.buffer.direct`
+is `true`, which moves them off the heap. Two thousand client connections hold half a gigabyte that way before any
+request. In Eclipse MAT all this means the dominator tree, then OQL query after OQL query; the report does it in one go:
 
 - **Values of the same size:** every `byte[]` of 64 KB or more, grouped by length, with how many have the same
   content (compared at their start, middle and end, 4 KB each; a checksum of all of it in a `.gz` dump), their total
-  and share of the heap. What each one is, when it is Hazelcast's serialized form (held by a message frame or a
-  `HeapData`): Java Serializable and its class, Compact and its type name, IdentifiedDataSerializable's factory and
-  class id, JSON, String. What holds them: a client message's frame (with the message type: `2,000 Map.Get
-  responses`), a member `Packet`, a `HeapData`, or something else.
-- **Outbound queues:** for each connection with something queued (`NioOutboundPipeline`: `writeQueue` and
-  `priorityWriteQueue`), its address, its type (Java client, Python client, member...), the client's name, version
-  and uuid, the number of messages and bytes, the message types (decoded from each message's first frame: message
-  type and correlation id) and the range of correlation ids.
-- **Requests in the heap:** the message tasks of that connection still in the heap, with what they asked for: the
-  call (`Map.Get`), the data structure's name, the key (a String key in full), the partition and the correlation id,
-  and whether its response is in the queue.
+  and share of the heap, and how many are garbage (unreachable: the next collection frees them). What each one is, when
+  it is Hazelcast's serialized form: Java Serializable and its class, Compact and its type name,
+  IdentifiedDataSerializable's factory and class id, JSON, String (its start in the table, the first 1,000 bytes of
+  its text on hover and when the row is open, with the length of all of it). **Stored in:** the map (cache, queue...) whose
+  storage holds those bytes, or holds a value with the same bytes; for a response, the map its request named.
+  **Where:** stored, queued to a connection, being written to it, being read from it, kept by client calls' futures
+  (a client's heap dump), the receive or send buffer of a connection, in messages that are garbage, with the message
+  types (`2,000 Map.Get responses`) and the requests they answer (`Map.Get on prices`). A member's own messages are
+  named too: `NormalResponse` (another member's answer to a call) and `Backup` (a write sent to a backup replica).
+- **Asked for:** the call, the map and key, when and by which clients: `Map.Get on prices, key ROOT · asked for 180
+  times within 2.5 s (41 s to 38 s before the dump), up to 120 in one second · by 3 clients: pricing-api-1 (100),
+  pricing-api-2 (50), batch-7 (30)` (red when it is a burst of 64 MB or more in one second). Clients that share a name
+  are told apart by their address: every client JVM calls its first client `hz.client_1` unless its configuration names
+  it (`ClientConfig.setInstanceName`, `instance-name`), so `by 4 clients, all named hz.client_1: 10.0.1.7:41234 (25),
+  ...`. The cell names three; hover it, or open the row, for all of them with their address and UUID. Copies that are garbage
+  already still count: many copies of one large value made in a short while are what fills the heap between two
+  collections. The requests are found in the objects still in the dump, garbage ones too. Known for certain: the
+  operations whose result is the value (`GetOperation`, run on this member), the calls the value came back to from the
+  member that owns it (the `Packet` held by the call's `InvocationFuture`, its `Invocation` and operation, whose
+  `callerUuid` is the client's), and the client of the connection a response is queued or being written to. A response
+  that is garbage is matched by its correlation id with the requests of the same id: the operations' `clientCallId`
+  (smart clients) and the message tasks (their request, client, map, key and start). Every client numbers its own
+  requests, so ids repeat across clients: such a match counts only when the requests known for certain name that map
+  and key (or half of the responses or more agree on one) and only one client's request is left. When the requests were
+  collected before the copies (they stayed in a write queue long enough to outlive them), the report says so: who asked
+  is no longer in the dump; the connections' counters below are then the lead.
+- **Forwarded requests:** said so, with the member they went to: `Forwarded requests: to the key's owner,
+  10.0.0.4:5701`. This member did not own the key, so for each request it asked the member that does and copied the
+  answer into the response to the client: each request leaves two copies here, the owner's answer (a `Packet` holding a
+  `NormalResponse`: its own row, the forwarded requests' answers bringing that value) and the response. A unisocket
+  client sends every request to the member it is connected to; a smart client sends it to the key's owner, unless it
+  does not know the partition table yet or the partition is moving. The answers tell it even when the calls are gone,
+  and a client that says how it routes its requests (5.5 and later) is shown as unisocket.
+- **The value itself:** click a row. The report does not carry the value (it would get too big), only how a String or
+  JSON value starts; it reads all of it from the heap dump when you ask. Choose the dump file in the page and it reads
+  just those bytes from it, on your computer
+  (nothing is uploaded), and saves them: `value-0x....bin` as the heap holds them and, for a String, JSON, `byte[]` or
+  Java serialized object, what is in it (`.txt`, `.json`, `.data.bin`, `.ser`). Or copy the command it shows, which
+  does the same where the dump is, `.gz` dumps included:
 
-It is red when one value has 10 copies or more adding up to 64 MB or more, or one connection has 64 MB or more
-queued, and the console and the Overview say it in one line:
+  ```
+  python3 hz_diag_parser.py --value 0x7f3a1b2c00@123456789 /data/dumps/member-3.hprof
+  ```
+
+- **Connections:** how many, of which kind (Java client, Python client, member...), their buffers on the heap and their
+  sizes, and per connection: its address, type, client name and version (and how it routes its requests: unisocket,
+  smart or multi-member, when the client says so: 5.5 and later), its buffers, the message being read, the one
+  being written, what is queued (messages, bytes, types, correlation ids), what its pipelines keep alive on their own
+  (exact: their buffers and the messages only they hold), what was sent to it and received from it since it opened
+  (its pipelines' `bytesWritten` and `bytesRead`, the last write and read, the average rate since the client
+  connected), and its write queue in the diagnostics. The connections sent the most are always listed. The message
+  tasks of that connection still in the heap show what they asked for: the call (`Map.Get`), the data structure, the
+  key (a String key in full), the partition, the correlation id, and whether its response is queued or being written.
+
+It is red when one value has 10 copies or more adding up to 64 MB or more (garbage ones included, and said so), when one connection has 64 MB or more
+to send (queued and being written), or when the connections' buffers take a fifth of the heap and 256 MB or more; the
+console and the Overview say it in one line:
 
 ```
-ALERT : heap dump member-3.hprof (10.0.0.3:5701): 2,000 copies of one 3.0 MB value (Java Serializable:
-        com.example.cache.PrefixTrie): 5.9 GB (62% of the heap); 2,000 Map.Get responses (5.9 GB) queued to
-        10.0.1.17:30220, Java client pricing-api; its requests still in the heap: Map.Get on prefixes, key ROOT
+ALERT : heap dump member-2.hprof (10.0.0.2:5701): 180 copies of one 6.0 MB value (String): 1.1 GB, all of them garbage
+        now (the next collection frees them), 180 in messages that are garbage: the responses to Map.Get on prices,
+        key ROOT; asked for 180 times within 2.5 s (41 s to 38 s before the dump), up to 120 in one second by 3
+        clients: pricing-api-1 (100), pricing-api-2 (50), batch-7 (30)
+ALERT : heap dump member-3.hprof (10.0.0.3:5701): 2,000 Map.Get responses (5.9 GB) to send to 10.0.1.17:30220,
+        Java client pricing-api, holding the bytes of what map prefixes stores (its pipelines keep 412.0 KB alive
+        on their own); its requests still in the heap: Map.Get on prefixes, key ROOT
+ALERT : heap dump member-5.hprof (10.0.0.5:5701): 1,804 connections (1,800 Java clients, 4 members) keep 451.0 MB
+        (37% of the heap) in their buffers: 1,804 receive buffers (225.5 MB) and 1,804 send buffers (225.5 MB) of
+        128.0 KB
 ```
 
-When the diagnostics of the same member have the connection's write queue (next section), each queue shows its peak
-there, with a button to the Network tab, and the other way round.
+Which data structure holds a value, what is garbage and what each connection keeps alive come from the exact pass
+(below): a plain `.hprof`, without `--heap-estimate`. A `.gz` dump gets the rest.
 
-Clicking a row gives the object addresses and the OQL to continue in Eclipse MAT (`SELECT * FROM OBJECTS 0x...`):
-retained sizes and paths to GC roots still need it. Sizes here are shallow. In a client's heap dump the same check
-shows its requests queued to the members.
+When the diagnostics of the same member have the connection's write queue (next section), each connection shows its
+peak there, with a button to the Network tab, and the other way round. Clicking a row also gives the object addresses and
+the OQL to continue in Eclipse MAT (`SELECT * FROM OBJECTS 0x...`). In a client's heap dump the same check shows its
+connections to the members and the responses its calls keep.
+
+#### Maps and other data structures in a heap dump
+
+What each map, cache, replicated map, multimap, queue, list, set and ringbuffer keeps alive on this member, exactly:
+every object that the GC roots reach only through its storage (all its record stores, for the primary and backup
+partitions the member holds, and its container: entries, keys, values, records, indexes, its MapStore), with its
+entries, the bytes per entry, and its values of 64 KB or more. A serialized value that something else holds too (a
+response being sent, a query's result) counts for the data structure that stores it; one that two data structures
+hold counts for neither. The console prints the largest:
+
+```
+data structures (exact): map prices 3.1 GB, 1,200,000 entries (48%), map sessions 410.2 MB, 85,000 entries (6%), ...
+```
 
 #### CP Subsystem objects in a heap dump
 
@@ -501,7 +574,8 @@ OutOfMemoryError.
 | `--budget N` | At most about N values for the per-item lines. Past that they get coarser and the rest keeps its resolution (default 8,000,000; 0 means no limit) |
 | `--heap-seconds N` | At most N seconds for each way a heap dump is read (default 120): all of it by address, over worker processes (a plain `.hprof`); then in file order for its large values; and as long again for the extra passes that read the names of the connections, clients and requests and what waiting threads wait for. Past that, each covers what it read. `0` keeps only the time the dump was taken |
 | `--heap-jobs N` | Worker processes that read a heap dump (default: one per CPU, 8 at most; `1` for none) |
-| `--heap-estimate` | Estimate what the instances of the most numerous classes and the SQL cursors left open hold, from a sample, instead of working it out exactly over the whole object graph (the default: their retained size, at the cost of a few more readings of the dump and about 2 bytes of memory per object, 4 with SQL cursors). `--heap-exact`, the old switch, is still accepted and changes nothing |
+| `--value ID[@OFFSET]` | Instead of a report: write one large value of a heap dump to `value-ID.bin` (and what is in it, for a String, JSON, `byte[]` or Java serialized object), with the input being the heap dump and the output folder the current one unless given. The Large values card gives the command for each value |
+| `--heap-estimate` | Estimate what the instances of the most numerous classes and the SQL cursors left open hold, from a sample, instead of working it out exactly over the whole object graph (the default: their retained size, and what each map, connection and SQL cursor keeps alive, at the cost of a few more readings of the dump and about 4 bytes of memory per object). Without the exact pass there is no per-map figure, and the large values do not say which map holds them or which are garbage. `--heap-exact`, the old switch, is still accepted and changes nothing |
 | `--heap-exact-minutes N` | At most N minutes per dump for the exact figures (default 60); past it, the estimate |
 | `--open` | Open the report in a browser when it's done |
 | `-q`, `--quiet` | Don't print progress |
@@ -529,7 +603,7 @@ and so on), **Find**, the time range and the theme.
 | **Invocations** | From the invocation sampler: how many invocations each member was waiting on at each sample, by operation, and how many of them for longer than the slow threshold; every invocation listed as slow, once, with its data structure, partition, target and how long it stayed pending, and which ones went past their call timeout; the partitions with the most (and their partition thread on the target). Only when the sampler is on |
 | **Operations** | Operation, response and executor queues, pending invocations, and executors whose pool was full while tasks waited (saturated) |
 | **Threads** | Stuck IO and operation threads: idle while work waited in their queue, at two dumps in a row or more. Per-thread metrics too |
-| **Dumps** | The thread dumps and heap dumps found: when each was taken and whose it is. For a thread dump, the threads with the same stack, contended locks, deadlocks, thread names, CPU and the whole dump; for a heap dump, whether it was written at an OutOfMemoryError and the failing thread's stack with what it worked on, how full the heap was and whether the file is whole, the CP Subsystem's registries, what the most numerous objects hold, its threads by stack, the Hazelcast calls never woken, the large values and outbound queues, the classes by shallow size and by instances, the largest objects, the Hazelcast classes and the GC roots. Find searches their text, stacks and class names. Only when there are dumps |
+| **Dumps** | The thread dumps and heap dumps found: when each was taken and whose it is. For a thread dump, the threads with the same stack, contended locks, deadlocks, thread names, CPU and the whole dump; for a heap dump, whether it was written at an OutOfMemoryError and the failing thread's stack with what it worked on, how full the heap was and whether the file is whole, the CP Subsystem's registries, the SQL cursors left open, what the most numerous objects hold, what each map and other data structure keeps alive, its threads by stack, the Hazelcast calls never woken, the large values (where each copy is, and the value itself on request) and the connections (their buffers and the messages in them), the classes by shallow size and by instances, the largest objects, the Hazelcast classes and the GC roots. Find searches their text, stacks and class names. Only when there are dumps |
 | **Network** | The outbound write queue of each connection: the bytes waiting to be written to it over time, and every connection that had 1 MB or more waiting, linked to the heap dump that holds the same queue; bytes in and out, connections and connection pipelines |
 | **Transfer** | How much each member received from and sent to each peer (other members, client hosts, WAN targets), from the per-connection counters |
 | **WAN** | WAN replication per publisher: outbound queues, events published, acknowledgements, failures, sync and consistency checks, WAN bytes and WAN operations |
