@@ -577,6 +577,7 @@ OutOfMemoryError.
 | `--value ID[@OFFSET]` | Instead of a report: write one large value of a heap dump to `value-ID.bin` (and what is in it, for a String, JSON, `byte[]` or Java serialized object), with the input being the heap dump and the output folder the current one unless given. The Large values card gives the command for each value |
 | `--heap-estimate` | Estimate what the instances of the most numerous classes and the SQL cursors left open hold, from a sample, instead of working it out exactly over the whole object graph (the default: their retained size, and what each map, connection and SQL cursor keeps alive, at the cost of a few more readings of the dump and about 4 bytes of memory per object). Without the exact pass there is no per-map figure, and the large values do not say which map holds them or which are garbage. `--heap-exact`, the old switch, is still accepted and changes nothing |
 | `--heap-exact-minutes N` | At most N minutes per dump for the exact figures (default 60); past it, the estimate |
+| `--colors N\|all` | How many members (or maps, operations, jobs...) a chart draws in their own colour before the rest share one grey (default 8). `all` gives each its own colour, even 20 members. The report can switch between this and all too |
 | `--open` | Open the report in a browser when it's done |
 | `-q`, `--quiet` | Don't print progress |
 
@@ -592,6 +593,11 @@ and so on), **Find**, the time range and the theme.
 - **Pickers:** what a tab shows is picked in a row of the bar that stays at the top of the page, for example an
   operation, a WAN publisher, a CP group, a kind of data structure, a metric or a kind of GC pause.
 - **Tables:** every chart has a *Table* button that lists its values.
+- **Colours:** a chart draws the first 8 members (or maps, operations...) in their own colour and the rest in grey,
+  `6 more in grey` in its legend. *Show each in its own colour* there, or the *Colours* button of the bar (shown when
+  there are more than 8 members), gives each line its own colour in every chart, and switches back. The report
+  remembers the choice in that browser; `--colors` sets what it starts with. Past about 10 colours some look alike:
+  hover a line, or click a name in the legend to hide or show it, to tell which is which.
 
 ### Diagnostics tabs
 

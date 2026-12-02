@@ -230,7 +230,7 @@ import tempfile
 import time
 import zlib
 
-__version__ = "2.27.3"
+__version__ = "2.28.1"
 
 # --------------------------------------------------------------------------- line formats
 # "27-10-2026 15:21:16 1793114476412 Name[..."   (the epoch millis are optional)
@@ -341,6 +341,19 @@ def points_arg(text):
         n = 0
     if n < 20:
         raise argparse.ArgumentTypeError("use 'max' or at least 20 points")
+    return n
+
+
+def colors_arg(text):
+    """--colors: how many series a chart draws in their own colour ('all': 0, every one)."""
+    if text.strip().lower() in ("all", "max"):
+        return 0
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError("use 'all' or a number of colours, 1 or more")
     return n
 
 
@@ -14137,6 +14150,10 @@ def build_arg_parser():
                     help="instead of a report: write a large value of the report (a byte[] of a heap dump, as its Large "
                          "values card gives it) to value-ID.bin, and what is in it; input_dir is then the heap dump, "
                          "output_dir the folder for the files (default: the current one)")
+    ap.add_argument("--colors", type=colors_arg, default=None, metavar="N|all",
+                    help="how many members (or maps, operations, jobs...) a chart draws in their own colour before the rest "
+                         "share one grey line colour (default 8; 'all': each in its own colour, even 20 members). The report "
+                         "switches between this and all too (the Colours button, or a legend's 'more in grey')")
     ap.add_argument("--open", action="store_true", help="open the report in a browser when done")
     ap.add_argument("-q", "--quiet", action="store_true", help="don't print progress")
     ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
@@ -14380,6 +14397,8 @@ def analyze(args):
         "timestamps": mx["timestamps"], "points": "max" if args.points is None else args.points,
         "pt0": prof["pt0"], "pstep": pbin or pnative, "pnative": pnative, "pfine": FINE_LO, "sstep": max(pbin or 0, snative),
     }
+    if args.colors is not None:                 # how many series a chart colours (0: all); 8 when not given
+        meta["colors"] = args.colors
     plist = [{"label": m.label, "files": len(m.files), "bytes": sum(f.size for f in m.files),
               "dirs": m.dirs, "lifetimes": [[int(u.cover[0][0]), int(u.cover[-1][1])] for u in m.units if u.cover],
               "cover": [[int(a), int(b)] for a, b in m.cover]} for m in members]
@@ -14933,6 +14952,9 @@ input[type="search"] { width: 200px; }
 .spacer { flex: 1 1 auto; }
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 14px 0 0; }
 .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+.kpi.kpi-wide { grid-column: span 2; }
+.kpi.kpi-row { grid-column: 1 / -1; order: 1; }     /* after the short cards: they keep their row */
+@media (max-width: 520px) { .kpi.kpi-wide { grid-column: 1 / -1; } }
 .kpi-label { font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
 .kpi-value { font-size: 24px; font-weight: 600; line-height: 1.25; margin-top: 2px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
@@ -15005,6 +15027,7 @@ code, .mname { font-family: var(--mono); font-size: 11.5px; color: var(--muted);
 .key { width: 14px; height: 2px; border-radius: 1px; flex: none; display: inline-block; }
 .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; display: inline-block; }
 .lg-note { font-size: 11.5px; color: var(--muted); }
+.lg-more { background: none; border: 0; padding: 0; font: inherit; font-size: 11.5px; color: var(--accent, #2a78d6); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 .key-oome { height: 0; border-top: 2px dashed var(--stuck); border-radius: 0; }
 .key-noome { height: 0; border-top: 2px dashed var(--native); border-radius: 0; }
 .key-start { height: 0; border-top: 2px dashed var(--warn); border-radius: 0; }
@@ -15615,7 +15638,26 @@ const root = document.documentElement;
 const mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const isDark = () => { const t = root.getAttribute("data-theme"); return t ? t === "dark" : !!(mq && mq.matches); };
 const scheme = () => isDark() ? "dark" : "light";
-const catColor = i => (i >= 0 && i < 8) ? CAT[scheme()][i] : GREY[scheme()];
+// past the 8th (only when the viewer asks for more colours: --colors, the Colours button): 16 more, then hues spread
+// by the golden angle. Many colours are harder to tell apart: the hover and a click on the legend tell which line is which
+const CAT_X = { light: ["#0f8b8d","#8c564b","#8a8a00","#28418f","#b5179e","#5fa82b","#8f2d56","#4cb3e6",
+                        "#a66d00","#7b4173","#4f6d7a","#e8836b","#2f6b3a","#9b5de5","#b5541c","#00a3b4"],
+                dark:  ["#1aa5a8","#b07a6e","#a9a92a","#5c76c9","#d14bbb","#6fbf3a","#c05a84","#56b8e8",
+                        "#c98a1c","#a8699f","#7f9cab","#e48f78","#4e9a5c","#ae7ff0","#d06d35","#18b8c8"] };
+const palColor = i => i < 8 ? CAT[scheme()][i] : i < 24 ? CAT_X[scheme()][i - 8] :
+  "hsl(" + Math.round((i - 24) * 137.508 % 360) + "," + (isDark() ? "55%," : "60%,") + (isDark() ? (i % 2 ? "62%" : "70%") : (i % 2 ? "38%" : "46%")) + ")";
+// how many series a chart draws in their own colour before the rest go grey: --colors (8 when not given; 0: all), or
+// what the viewer chose in this browser (the Colours button, a legend's "more in grey")
+const COL_DEF = META.colors == null ? 8 : META.colors;
+let COLS = COL_DEF;
+try { const v = window.localStorage.getItem("hzdiag.colors"); if (v != null && /^\d+$/.test(v)) COLS = +v; } catch (e) { /* no storage: the default */ }
+const colN = () => COLS > 0 ? COLS : Infinity;
+const isFaint = i => i >= colN();
+function setColors(n) {
+  COLS = n;
+  try { if (n === COL_DEF) window.localStorage.removeItem("hzdiag.colors"); else window.localStorage.setItem("hzdiag.colors", String(n)); } catch (e) { /* not kept */ }
+}
+const catColor = i => (i >= 0 && i < colN()) ? palColor(i) : GREY[scheme()];
 const memberColor = m => catColor(m);
 const grey = () => GREY[scheme()];
 /* ---------- latency groups. The profiler buckets double in size (powers of 2 microseconds): a boundary b is
@@ -16678,7 +16720,7 @@ function buildLegend(p, spec) {
   if (ser.length < 2 && !spec.legendAlways) { lg.hidden = true; return; }
   lg.hidden = false;
   const colored = ser.filter(s => !s.faint), faint = ser.filter(s => s.faint);
-  for (const s of colored.slice(0, 24)) {
+  for (const s of colored.slice(0, 64)) {
     const b = el("button", "lg" + (p.off.has(s.key) ? " off" : ""), lg);
     b.type = "button"; b.title = s.label + " · click to hide or show";
     const k = el("span", spec.kind === "stack" ? "sw" : "key", b); k.style.background = s.color || grey();
@@ -16688,6 +16730,17 @@ function buildLegend(p, spec) {
   if (faint.length) {
     const b = el("span", "lg lg-static", lg), k = el("span", "key", b); k.style.background = grey();
     el("span", null, b, spec.faintLabel || (fmtInt(faint.length) + " more in grey"));
+  }
+  if (!spec.faintLabel && faint.some(s => s.color == null || s.color === grey()) && colN() < Infinity) {     // all in colour
+    const a = el("button", "lg-more", lg, "show each in its own colour");
+    a.type = "button";
+    a.title = "Draw every line in its own colour, in every chart (the Colours button switches back)";
+    a.addEventListener("click", () => { setColors(0); update(); });
+  } else if (COLS !== COL_DEF && colored.length > (COL_DEF || Infinity)) {
+    const a = el("button", "lg-more", lg, "only " + fmtInt(COL_DEF) + " in colour");
+    a.type = "button";
+    a.title = "Back to " + fmtInt(COL_DEF) + " colours, the rest in grey, in every chart";
+    a.addEventListener("click", () => { setColors(COL_DEF); update(); });
   }
   if (spec.legendNote) el("span", "lg-note", lg, spec.legendNote);
 }
@@ -16756,7 +16809,7 @@ function metricSpec(r, o) {
       if (!rows.length) continue;
       const s = combine(rows, r.am || r.a);
       n++;
-      series.push(Object.assign({ key: "e:" + e.label, label: e.label, color: e.rank < 8 ? catColor(e.rank) : null, faint: e.rank >= 8,
+      series.push(Object.assign({ key: "e:" + e.label, label: e.label, color: !isFaint(e.rank) ? catColor(e.rank) : null, faint: isFaint(e.rank),
         sel: o.hl != null && e.label === o.hl, dim: o.hl != null && e.label !== o.hl }, s));
     }
     if (r.ne > ents.length) foot = "Lines for the " + ents.length + " most active of " + fmtInt(r.ne) + " (raise --top to keep more).";
@@ -16764,12 +16817,12 @@ function metricSpec(r, o) {
     if (sel.size > 1) note += am === "max" ? " · highest across members" : am === "min" ? " · lowest across members" : " · summed over members";
   } else if (o.only != null && ents) {
     const e = ents.find(x => x.label === o.only);
-    if (e) for (const s of e.rows) if (sel.has(s.m)) series.push(Object.assign({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: s.m >= 8 }, s));
+    if (e) for (const s of e.rows) if (sel.has(s.m)) series.push(Object.assign({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: isFaint(s.m) }, s));
   } else if (ef && ents) {
-    for (const [m, rows] of entRowsByMember(r, ef)) series.push(Object.assign({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: m >= 8 }, combine(rows, r.a), { m }));
+    for (const [m, rows] of entRowsByMember(r, ef)) series.push(Object.assign({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: isFaint(m) }, combine(rows, r.a), { m }));
     if (r.ne > ents.length) foot = "From the " + ents.length + " most active of " + fmtInt(r.ne) + " items (raise --top to keep more).";
   } else {
-    for (const s of mSeries(r)) if (sel.has(s.m)) series.push(Object.assign({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: s.m >= 8 }, s));
+    for (const s of mSeries(r)) if (sel.has(s.m)) series.push(Object.assign({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: isFaint(s.m) }, s));
     if (ents) note += " · " + (r.a === "max" ? "highest of all " : r.a === "min" ? "lowest of all " : "sum of all ") + itemWord(r, true);
   }
   const agg = isRate(r) ? "mean" : "max";
@@ -17217,6 +17270,10 @@ function buildToolbar() {
   const hint = el("span", "hint", tb);
   document.addEventListener("keydown", e => { if (e.key === "Escape" && (state.msel || fromIn.value || toIn.value)) clearSpan(); });
   el("span", "spacer", tb);
+  const cols = el("button", "btn", tb);
+  cols.type = "button";
+  cols.title = "How many members (or maps, operations...) a chart draws in their own colour before the rest go grey";
+  cols.addEventListener("click", () => { setColors(COLS === 0 ? (COL_DEF || 8) : 0); update(); });
   const theme = el("button", "btn", tb);
   theme.type = "button";
   const order = [null, "light", "dark"], names = { null: "Theme: auto", light: "Theme: light", dark: "Theme: dark" };
@@ -17239,6 +17296,8 @@ function buildToolbar() {
     txt.appendChild(document.createTextNode(" (" + dur((state.x1 - state.x0) / 1000) + ")"));
     reset.disabled = full;
     theme.textContent = names[root.getAttribute("data-theme")];
+    cols.hidden = MEMBERS.length <= Math.min(8, COL_DEF || 8) && COLS === COL_DEF;
+    cols.textContent = "Colours: " + (COLS === 0 ? "all" : fmtInt(COLS));
     const ms = state.msel, measuring = state.dragMode === "measure";
     mbar.hidden = !ms && !measuring;
     if (document.activeElement !== fromIn) fromIn.value = ms ? shortTime(ms[0]) : "";
@@ -17259,8 +17318,11 @@ function kpi(host, label, value, sub) {
   const k = el("div", "kpi", host);
   el("div", "kpi-label", k, label); el("div", "kpi-value", k, value);
   if (sub) el("div", "kpi-sub", k, sub);
+  // a long text gets a wider card (the whole row past KPI_ROW characters) rather than a tall, narrow one
+  if (sub && sub.length > KPI_ROW) k.classList.add("kpi-row"); else if (sub && sub.length > KPI_WIDE) k.classList.add("kpi-wide");
   return k;
 }
+const KPI_WIDE = 180, KPI_ROW = 360;
 const tabUpdaters = [];
 function update() {
   syncers.forEach(f => f());
@@ -17356,7 +17418,7 @@ function heapPctSeries() {
       if (ms) { const j = s.o - ms.o + i; mx = j >= 0 && j < ms.v.length ? ms.v[j] : NaN; }
       v[i] = mx > 0 ? 100 * s.v[i] / mx : NaN;
     }
-    out.push({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: s.m >= 8, t0: s.t0, step: s.step, v, o: s.o, f: 1, agg: "max" });
+    out.push({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: isFaint(s.m), t0: s.t0, step: s.step, v, o: s.o, f: 1, agg: "max" });
   }
   return out;
 }
@@ -17376,7 +17438,7 @@ function sumSeries(names, scale) {
   for (const [m, rows] of per) {
     const c = combine(rows, "sum");
     const v = c.v.map(x => x * scale);
-    out.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: m >= 8, t0: c.t0, step: c.step, v, o: c.o, f: 1, agg: "mean" });
+    out.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: isFaint(m), t0: c.t0, step: c.step, v, o: c.o, f: 1, agg: "mean" });
   }
   return out.sort((a, b) => a.label < b.label ? -1 : 1);
 }
@@ -17403,7 +17465,7 @@ function clusterRuns() {
       if (p && p[2] === r[2] && p[3] === r[3] && p[4] === r[4] && r[0] - p[1] <= 180000) { p[1] = Math.max(p[1], r[1]); continue; }
       runs.push(r.slice());
     }
-    out.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: m >= 8, runs });
+    out.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: isFaint(m), runs });
   }
   return out.sort((a, b) => a.label < b.label ? -1 : 1);
 }
@@ -18278,7 +18340,7 @@ function ivSeries(kind, width) {
       const pts = [];
       for (let i = 0; i < c.t.length; i++) if (c.t[i] >= x0 - pad && c.t[i] <= x1 + pad) pts.push([c.t[i], c.v[i]]);
       const th = ivThin(pts, width), P = IV_PER.get(c.m) || 60000;
-      out.push({ key: "m:" + c.m, label: MEMBERS[c.m].label, color: memberColor(c.m), faint: c.m >= 8, pts: th.pts, join: Math.max(2.5 * P, 2.5 * th.bw) });
+      out.push({ key: "m:" + c.m, label: MEMBERS[c.m].label, color: memberColor(c.m), faint: isFaint(c.m), pts: th.pts, join: Math.max(2.5 * P, 2.5 * th.bw) });
     }
     return out;
   }
@@ -18305,7 +18367,7 @@ function ivSeries(kind, width) {
   const ops = Array.from(per.keys()).filter(oi => Array.from(per.get(oi).values()).some(v => v > 0)).sort((a, b) => a - b);
   for (const oi of ops.slice(0, 12)) {
     const mp = per.get(oi), th = ivThin(sl.map(b => [b * P, mp.get(b) || 0]), width);
-    out.push({ key: "o:" + IV.ops[oi], label: ivShort(IV.ops[oi]), color: oi < 8 ? catColor(oi) : null, faint: oi >= 8, pts: th.pts, join: Math.max(2.5 * P, 2.5 * th.bw) });
+    out.push({ key: "o:" + IV.ops[oi], label: ivShort(IV.ops[oi]), color: !isFaint(oi) ? catColor(oi) : null, faint: isFaint(oi), pts: th.pts, join: Math.max(2.5 * P, 2.5 * th.bw) });
   }
   return out;
 }
@@ -18634,7 +18696,7 @@ function buildLogsMigrations(sec) {
         if (e.outcome === "completed" && (!e.pts.length || e.pts[e.pts.length - 1][1] !== 0)) pts.push([e.end, 0]);
       }
       const series = Array.from(by.entries()).sort((a, b) => a[0] - b[0]).map(([m, pts]) =>
-        ({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: m >= 8, pts, join: 600000, dots: true }));
+        ({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: isFaint(m), pts, join: 600000, dots: true }));
       drawTS(p, { series, unit: "count", fmt: v => fmtInt(v) + " migration" + (v === 1 ? "" : "s"), shade: false,
         note: "remaining migrations of each plan, from its first line to its end (Remaining migration tasks lines between)" });
     } });
@@ -19107,7 +19169,7 @@ function structView(tab, sec, kinds, cat, o) {
           const r = MREC.get(k.change);
           const p = addPanel(tab, detail, { title: "How fast the value changes", code: k.change, height: 170, render: pp => {
             const e = eSeries(r).find(x => x.label === name), ss = selSet(), series = [];
-            if (e) for (const s of e.rows) if (ss.has(s.m)) series.push(Object.assign({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: s.m >= 8 }, changeSeries(s)));
+            if (e) for (const s of e.rows) if (ss.has(s.m)) series.push(Object.assign({ key: "m:" + s.m, label: MEMBERS[s.m].label, color: memberColor(s.m), faint: isFaint(s.m) }, changeSeries(s)));
             drawTS(pp, { series, unit: r.u, rate: true, note: "per second, average per {step} · from the value at each dump; every CP member reports the same value", noDirect: series.length > 1 });
           } });
           p.mapDetail = true;
@@ -19346,7 +19408,7 @@ function buildCluster(sec) {
       }
       const series = Array.from(per.values()).sort((a, b) => a.m - b.m || (a.peer < b.peer ? -1 : 1)).map((x, i) => ({
         key: "h:" + x.m + x.kind + x.peer, label: MEMBERS[x.m].label + " → " + x.peer + " (" + (x.kind === "O" ? "operation" : "member") + ")",
-        color: catColor(i), faint: i >= 8, pts: x.pts, join: 60000, dots: true }));
+        color: catColor(i), faint: isFaint(i), pts: x.pts, join: 60000, dots: true }));
       drawTS(p, { series, unit: "s", note: "seconds without a heartbeat, when it was late (the plugins log only those)", fmt: v => sig3(v) + " s", noDirect: true });
     } });
   }
@@ -19436,7 +19498,7 @@ function ratioSeries(numName, denName) {
       const j = a.o - b.o + i;
       if (j >= 0 && j < b.v.length && b.v[j] > 0 && a.v[i] === a.v[i]) v[i] = a.v[i] / b.v[j];
     }
-    out.push({ key: "m:" + a.m, label: MEMBERS[a.m].label, color: memberColor(a.m), faint: a.m >= 8, t0: a.t0, step: a.step, v, o: a.o, f: 1, agg: "max" });
+    out.push({ key: "m:" + a.m, label: MEMBERS[a.m].label, color: memberColor(a.m), faint: isFaint(a.m), t0: a.t0, step: a.step, v, o: a.o, f: 1, agg: "max" });
   }
   return out;
 }
@@ -20125,7 +20187,7 @@ function buildThreads(sec) {
     used.add(name);
     const p = metricPanel("threads", sec, name, prettyName(name), { tweak: spec => {
       spec.note = "highest per {step} · highest thread of each member";
-      if (NM <= 8) { spec.series.push({ key: "ref", label: refLabel, color: null, faint: true, runs: [[X_MIN, X_MAX, thr]] }); spec.faintLabel = refLabel; }
+      if (NM <= colN()) { spec.series.push({ key: "ref", label: refLabel, color: null, faint: true, runs: [[X_MIN, X_MAX, thr]] }); spec.faintLabel = refLabel; }
     } });
     if (p) p.card.querySelector("code").textContent = code;
   };
@@ -20655,7 +20717,7 @@ function buildLogsOverview(sec) {
       const ss = selSet(), series = [];
       for (const [mi, rows] of LOGS.membership) {
         if (!ss.has(mi)) continue;
-        series.push({ key: "m:" + mi, label: MEMBERS[mi].label, color: memberColor(mi), faint: mi >= 8, runs: stepRuns(rows.map(r => [r[0], r[1]]), logEnd(mi)) });
+        series.push({ key: "m:" + mi, label: MEMBERS[mi].label, color: memberColor(mi), faint: isFaint(mi), runs: stepRuns(rows.map(r => [r[0], r[1]]), logEnd(mi)) });
       }
       drawTS(p, { series, unit: "count", note: "from the 'Members {size:…}' lines", fmt: v => fmtInt(v) + " member" + (v === 1 ? "" : "s"), shade: false });
     } });
@@ -20727,7 +20789,7 @@ function healthSeries(keys, scale) {
       for (const a of arrs) { const x = a[i]; if (x != null) { v += x; any = true; } }
       if (any) pts.push([times[i], v * (scale || 1)]);
     }
-    if (pts.length) out.push({ key: "m:" + mi, label: MEMBERS[mi].label, color: memberColor(mi), faint: mi >= 8, pts, join: hJoin(mi, times), dots: pts.length < 60 });
+    if (pts.length) out.push({ key: "m:" + mi, label: MEMBERS[mi].label, color: memberColor(mi), faint: isFaint(mi), pts, join: hJoin(mi, times), dots: pts.length < 60 });
   }
   return out;
 }
@@ -20968,7 +21030,7 @@ function buildLogsCp(sec) {
     const series = Array.from(by.keys()).sort().map((g, i) => {
       let hi = -1;
       const pts = by.get(g).sort((a, b) => a[0] - b[0]).filter(x => { if (x[1] < hi) return false; hi = x[1]; return true; });
-      return { key: "g:" + g, label: g, color: catColor(i), faint: i >= 8, runs: stepRuns(pts, sp ? sp[1] : null) };
+      return { key: "g:" + g, label: g, color: catColor(i), faint: isFaint(i), runs: stepRuns(pts, sp ? sp[1] : null) };
     });
     drawTS(p, { series, unit: "count", note: "the highest term the selected members logged, per group", fmt: v => "term " + fmtInt(v), shade: false, legendAlways: true });
   } });
@@ -21289,7 +21351,7 @@ function buildTransfer(sec) {
     const step = trStep(p, trFine(srcs.concat(TR_LINKS.filter(L => mis.indexOf(L.m) >= 0))));
     const series = mis.map(mi => {
       const g = TR_TOT.has(mi) ? trGrid([TR_TOT.get(mi)], step) : trGrid(TR_LINKS.filter(L => L.m === mi), step);
-      return trSeries("m:" + mi, MEMBERS[mi].label, memberColor(mi), g, dirCol, step, trCover(mi, g.t0, step, g.n), (a, b) => totAmt(mi, a, b)[dirCol], { faint: mi >= 8 });
+      return trSeries("m:" + mi, MEMBERS[mi].label, memberColor(mi), g, dirCol, step, trCover(mi, g.t0, step, g.n), (a, b) => totAmt(mi, a, b)[dirCol], { faint: isFaint(mi) });
     });
     drawTS(p, { series, unit: "bytes", rate: "/s", shade: false, measure: "rate", fmt: trFmt(step), note: "per second, average per " + stepName(step) });
   };
@@ -21314,8 +21376,8 @@ function buildTransfer(sec) {
       const step = trStep(p, trFine(pick));
       const series = pick.map(L => {
         const g = trGrid([L], step), r = TR_RANK.get(L.i);
-        return trSeries("l:" + L.i, trLinkName(L), catColor(r < 8 ? r : 99), g, dirCol, step, trCover(L.m, g.t0, step, g.n), (x, y) => linkAmt(L, x, y)[dirCol],
-          { sel: sel === L, faint: r >= 8 && sel !== L });
+        return trSeries("l:" + L.i, trLinkName(L), catColor(r), g, dirCol, step, trCover(L.m, g.t0, step, g.n), (x, y) => linkAmt(L, x, y)[dirCol],
+          { sel: sel === L, faint: isFaint(r) && sel !== L });
       });
       drawTS(p, { series, unit: "bytes", rate: "/s", shade: false, measure: "rate", fmt: trFmt(step), noDirect: true, legendAlways: true,
         note: (cand.length > 8 ? "the 8 busiest of " + cand.length : cand.length + " member and peer pair" + (cand.length === 1 ? "" : "s")) + " in view · per second, average per " + stepName(step),
@@ -21438,7 +21500,7 @@ const JET_JOBS = JET ? JET.jobs.map((j, i) => {
 }) : [];
 const JET_AGG = { qf: "max", wl: "max" };
 const jetStatus = c => c == null ? "not reported" : JET.status[c] || "status " + c;
-const jetColor = j => j.r != null && j.r < 8 ? catColor(j.r) : null;
+const jetColor = j => j.r != null && !isFaint(j.r) ? catColor(j.r) : null;
 const jetRole = v => v.src ? "source" : v.snk ? "sink" : "";
 const jetJob = () => state.jetJob != null && JET_JOBS[state.jetJob] ? JET_JOBS[state.jetJob] : null;
 const jetHit = (j, q) => !q || j.label.toLowerCase().indexOf(q) >= 0 || j.id.toLowerCase().indexOf(q) >= 0 || j.verts.some(v => v.n.toLowerCase().indexOf(q) >= 0);
@@ -21488,7 +21550,7 @@ function jetSeries(c) {
       const key = c.v(v);
       if (!key || (q && v.n.toLowerCase().indexOf(q) < 0 && !jetHit(j, q))) return;
       const s = jetLine(v, key);
-      if (s) out.push(Object.assign({ key: "v:" + k, label: v.n + (jetRole(v) ? " (" + jetRole(v) + ")" : ""), color: k < 8 ? catColor(k) : null, faint: k >= 8,
+      if (s) out.push(Object.assign({ key: "v:" + k, label: v.n + (jetRole(v) ? " (" + jetRole(v) + ")" : ""), color: !isFaint(k) ? catColor(k) : null, faint: isFaint(k),
         agg: c.rate ? "mean" : undefined }, s));
     });
   } else {
@@ -21950,7 +22012,7 @@ function buildGc(sec) {
             if (b === last) pts[pts.length - 1] = [e.t, v]; else pts.push([e.t, v]);
             last = b;
           }
-          if (pts.length) series.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: m >= 8, pts, join: 1800000 });
+          if (pts.length) series.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: isFaint(m), pts, join: 1800000 });
         }
         const R = gcRegion(selMembers());
         drawTS(p, { series, unit: R ? "bytes" : "count", note: "highest per " + stepName(step) + (R ? " · regions × region size" : " · regions"), cover: gcCover, coverLabel: "no GC log" });
@@ -21990,7 +22052,7 @@ function buildGc(sec) {
         if ((e.h || 0) * MB > hs[hs.length - 1][1]) hs[hs.length - 1][1] = (e.h || 0) * MB;
       }
       if (!lo.length) continue;
-      series.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: m >= 8, pts: lo, join: 1800000 });
+      series.push({ key: "m:" + m, label: MEMBERS[m].label, color: memberColor(m), faint: isFaint(m), pts: lo, join: 1800000 });
       series.push({ key: "h:" + m, label: MEMBERS[m].label + " heap size", faint: true, pts: hs, join: 1800000 });
     }
     drawTS(p, { series, unit: "bytes", note: "lowest per " + stepName(step) + " (the live data, roughly) · grey: heap size", faintLabel: "heap size", cover: gcCover, coverLabel: "no GC log" });
@@ -22002,7 +22064,7 @@ function buildGc(sec) {
       if (!GC_COVER[m]) continue;
       const B = gcBins(step, m, 0);
       for (const e of by.get(m) || []) { const i = Math.floor(e.t / step) - B.n0; if (i >= 0 && i < B.n) B.v[i] = (B.v[i] || 0) + 100 * e.p / step; }
-      series.push({ key: "m:" + m, m, label: MEMBERS[m].label, color: memberColor(m), faint: m >= 8, t0: B.t0, step, v: B.v, o: 0, noAgg: true, agg: "mean" });
+      series.push({ key: "m:" + m, m, label: MEMBERS[m].label, color: memberColor(m), faint: isFaint(m), t0: B.t0, step, v: B.v, o: 0, noAgg: true, agg: "mean" });
     }
     drawTS(p, { series, unit: "pct", note: "per " + stepName(step) + (gcState.sel ? " · " + gcSelName(gcState.sel) : ""), cover: gcCover, coverLabel: "no GC log", measure: "gauge" });
   } });
@@ -23394,7 +23456,7 @@ function buildWriteQueues(sec) {
       const ss = selSet(), series = [];
       WQ.rows.forEach((r, i) => {
         if (!r.pts || !ss.has(r.m)) return;
-        series.push({ key: "wq:" + i, label: (r.remote || "?") + (NDIAG > 1 ? " · " + MEMBERS[r.m].label : ""), color: i < 8 ? catColor(i) : null, faint: i >= 8,
+        series.push({ key: "wq:" + i, label: (r.remote || "?") + (NDIAG > 1 ? " · " + MEMBERS[r.m].label : ""), color: !isFaint(i) ? catColor(i) : null, faint: isFaint(i),
           pts: r.pts, join: 3 * 60000 });
       });
       drawTS(p, { series, unit: "bytes", note: "at each dump · the " + fmtInt(series.length) + " connections with the most", legendAlways: true });
